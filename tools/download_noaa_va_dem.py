@@ -130,6 +130,14 @@ def _download(url: str, out_path: str, timeout_s: float = 30.0, chunk_bytes: int
     sys.stdout.flush()
     os.replace(tmp_path, out_path)
 
+def _local_size(path: str) -> int | None:
+    try:
+        if not os.path.exists(path):
+            return None
+        return int(os.path.getsize(path))
+    except Exception:
+        return None
+
 
 def _gdalwarp() -> str | None:
     return shutil.which("gdalwarp")
@@ -187,6 +195,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--filename", default="", help="Override output filename (default: inferred from URL).")
     ap.add_argument("--info", action="store_true", help="Only print remote URL + size (no download).")
     ap.add_argument("--download", action="store_true", help="Perform the download (explicit).")
+    ap.add_argument("--overwrite", action="store_true", help="If output exists but size mismatches remote, overwrite it.")
     ap.add_argument(
         "--split-cities",
         action="store_true",
@@ -250,10 +259,32 @@ def main(argv: list[str]) -> int:
             print("Refusing to download without --download. (Use --info to preview size.)", file=sys.stderr)
             return 3
 
-        if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
-            print("Already exists; skipping download.")
-            downloaded_paths.append(out_path)
-            continue
+        local_n = _local_size(out_path)
+        if isinstance(local_n, int) and local_n > 0:
+            if isinstance(size, int) and size > 0 and local_n == size:
+                print("Already exists with matching size; skipping download.")
+                downloaded_paths.append(out_path)
+                continue
+            if not args.overwrite:
+                print(
+                    "Output already exists but size does not match remote (or remote size unknown).\n"
+                    f"- local:  {_fmt_bytes(local_n)} ({local_n} bytes)\n"
+                    f"- remote: {_fmt_bytes(size)} ({size if isinstance(size, int) else 'n/a'} bytes)\n"
+                    "Refusing to overwrite without --overwrite.",
+                    file=sys.stderr,
+                )
+                return 4
+            print("Output exists but size mismatches remote; overwriting (--overwrite).")
+            try:
+                os.remove(out_path)
+            except Exception:
+                pass
+            try:
+                part = out_path + ".part"
+                if os.path.exists(part):
+                    os.remove(part)
+            except Exception:
+                pass
 
         print("Starting download...")
         try:

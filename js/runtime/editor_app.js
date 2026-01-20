@@ -1,44 +1,263 @@
 import { getGl, isWebGL2 } from './gl.js';
 import { Camera } from './camera.js';
 import { TerrainRenderer } from './terrain_renderer.js';
+import { WaterRenderer } from './water_renderer.js';
+import { WaterMeshRenderer } from './water_mesh_renderer.js';
 import { LinesRenderer } from './lines_renderer.js';
-import { loadDatasetManifest, resolveDatasetBundle, loadWgs84LineGeoJson, loadWgs84BuildingsGeoJson, loadWgs84RoadsGeoJson } from './osm_loader.js';
+import { SkyRenderer } from './sky_renderer.js';
+import { PostFxRenderer } from './postfx_renderer.js';
+import { loadDatasetManifest, resolveDatasetBundle, loadWgs84LineGeoJson, loadWgs84BuildingsGeoJson, loadWgs84BuildingFootprintsGeoJson, loadWgs84RoadsGeoJson, loadWgs84RoadLabelsGeoJson, loadWgs84PropsGeoJson, loadWgs84WaterGeoJson, loadWgs84RailsGeoJson, loadWgs84BarriersGeoJson, loadWgs84PowerLinesGeoJson, loadWgs84TreesGeoJson } from './osm_loader.js';
 import { loadHeightmapU16 } from './heightmap_loader.js';
 import { InstancedBoxRenderer } from './instanced_box_renderer.js';
+import { InstancedBoxTilesRenderer } from './instanced_box_tiles_renderer.js';
+import { InstancedTilesStreamer } from './instanced_tiles_streamer.js';
+import { ExtrudedBuildingsRenderer, buildExtrudedBuildingsMesh } from './extruded_buildings_renderer.js';
+import { BuildingFootprintsTilesStreamer } from './building_footprints_tiles_streamer.js';
+import { generateIndoorFloorplan, buildIndoorDebugLinesFromFloorplan } from './indoor_floorplan_generator.js';
 import { generateAiCity } from './procedural_ai_city.js';
 import { PlayerController } from './player_controller.js';
 import { el, clear, clamp } from '../ui/dom.js';
-import { mat4 } from 'gl-matrix';
+import { mat4, vec4 } from 'gl-matrix';
+
+function extractCityFromDatasetLabel(label) {
+  const s = String(label || '').trim();
+  if (!s) return '';
+  const i0 = s.indexOf('(');
+  const i1 = s.indexOf(')', i0 + 1);
+  if (i0 >= 0 && i1 > i0 + 1) return s.slice(i0 + 1, i1).trim();
+  return '';
+}
+
+// Rough city bounding boxes (WGS84) for "Hampton Roads cities" mode.
+// These are used only to pick the *current* city label for the camera.
+const HAMPTON_ROADS_CITY_BBOX_WGS84 = [
+  { name: 'Virginia Beach', bb: { minLon: -76.35, minLat: 36.65, maxLon: -75.86, maxLat: 36.97 } },
+  { name: 'Chesapeake', bb: { minLon: -76.65, minLat: 36.50, maxLon: -76.05, maxLat: 36.86 } },
+  { name: 'Norfolk', bb: { minLon: -76.36, minLat: 36.84, maxLon: -76.16, maxLat: 36.97 } },
+  { name: 'Portsmouth', bb: { minLon: -76.45, minLat: 36.78, maxLon: -76.28, maxLat: 36.90 } },
+  { name: 'Suffolk', bb: { minLon: -76.95, minLat: 36.55, maxLon: -76.30, maxLat: 37.16 } },
+  { name: 'Hampton', bb: { minLon: -76.40, minLat: 37.00, maxLon: -76.20, maxLat: 37.10 } },
+  { name: 'Newport News', bb: { minLon: -76.70, minLat: 36.93, maxLon: -76.38, maxLat: 37.18 } },
+];
+
+function hamptonRoadsCityAtXZ(x, z, originLonLat) {
+  if (!Number.isFinite(Number(x)) || !Number.isFinite(Number(z))) return '';
+  const mb0 = computeMeterBoundsFromWgs84Bbox(HAMPTON_ROADS_CITY_BBOX_WGS84[0]?.bb, originLonLat);
+  if (!mb0) return '';
+
+  const px = Number(x);
+  const pz = Number(z);
+  /** @type {{ name: string, area: number }|null} */
+  let bestInside = null;
+  /** @type {{ name: string, d2: number }|null} */
+  let bestNear = null;
+
+  for (const c of HAMPTON_ROADS_CITY_BBOX_WGS84) {
+    const mb = computeMeterBoundsFromWgs84Bbox(c.bb, originLonLat);
+    if (!mb) continue;
+    const minX = Number(mb.minX), maxX = Number(mb.maxX), minZ = Number(mb.minY), maxZ = Number(mb.maxY);
+    const inside = (px >= minX && px <= maxX && pz >= minZ && pz <= maxZ);
+    if (inside) {
+      const area = Math.max(1, (maxX - minX) * (maxZ - minZ));
+      if (!bestInside || area < bestInside.area) bestInside = { name: c.name, area };
+      continue;
+    }
+    const dx = (px < minX) ? (minX - px) : ((px > maxX) ? (px - maxX) : 0);
+    const dz = (pz < minZ) ? (minZ - pz) : ((pz > maxZ) ? (pz - maxZ) : 0);
+    const d2 = dx * dx + dz * dz;
+    if (!bestNear || d2 < bestNear.d2) bestNear = { name: c.name, d2 };
+  }
+
+  if (bestInside) return bestInside.name;
+  // If we're outside all bboxes (e.g. over water), still pick the nearest city when reasonably close.
+  if (bestNear && Math.sqrt(bestNear.d2) < 35000) return bestNear.name; // 35km
+  return '';
+}
+
+function prettyRegionFromDataset(dsId, extractedCity) {
+  const id = String(dsId || '').trim();
+  const city = String(extractedCity || '').trim();
+  // Hampton Roads "cities" bundle is intentionally metro-wide; surface the actual city set.
+  if (city.toLowerCase() === 'hampton roads cities' || id.includes('hampton_roads_cities')) {
+    return 'Virginia Beach · Chesapeake · Norfolk · Portsmouth · Suffolk · Hampton · Newport News';
+  }
+  return '';
+}
+
+function toRad(deg) {
+  return (Number(deg) || 0) * Math.PI / 180;
+}
+
+function normDeg360(deg) {
+  const d = Number(deg) || 0;
+  return ((d % 360) + 360) % 360;
+}
+
+function angularDiffDeg(a, b) {
+  // Smallest difference in degrees, in [0..180].
+  const da = normDeg360(a);
+  const db = normDeg360(b);
+  const d = ((da - db + 540) % 360) - 180;
+  return Math.abs(d);
+}
+
+function cardinal8FromDeg(deg) {
+  const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+  const d = normDeg360(deg);
+  const i = Math.round(d / 45) % 8;
+  return dirs[i] || 'N';
+}
+
+// Equirectangular projection around a chosen origin (matches `osm_loader.js`).
+function projectLonLatMeters(lon, lat, originLon, originLat) {
+  const R = 6378137.0;
+  const lam = toRad(lon);
+  const phi = toRad(lat);
+  const lam0 = toRad(originLon);
+  const phi0 = toRad(originLat);
+  const x = (lam - lam0) * Math.cos(phi0) * R;
+  const y = (phi - phi0) * R;
+  return [x, y];
+}
+
+function downsampleU16Nearest(srcU16, srcW, srcH, dstW, dstH) {
+  const sw = Math.max(2, Number(srcW) | 0);
+  const sh = Math.max(2, Number(srcH) | 0);
+  const dw = Math.max(2, Number(dstW) | 0);
+  const dh = Math.max(2, Number(dstH) | 0);
+  if (!(srcU16 instanceof Uint16Array) || srcU16.length < sw * sh) return new Uint16Array(dw * dh);
+  if (sw === dw && sh === dh) return srcU16;
+  const out = new Uint16Array(dw * dh);
+  for (let y = 0; y < dh; y++) {
+    const sy = Math.min(sh - 1, Math.max(0, Math.round((y / (dh - 1)) * (sh - 1))));
+    const rowS = sy * sw;
+    const rowD = y * dw;
+    for (let x = 0; x < dw; x++) {
+      const sx = Math.min(sw - 1, Math.max(0, Math.round((x / (dw - 1)) * (sw - 1))));
+      out[rowD + x] = srcU16[rowS + sx] || 0;
+    }
+  }
+  return out;
+}
+
+function heightmapSampleSource(map) {
+  const hw = Number(map?.heightmap?.fullGrid?.width);
+  const hh = Number(map?.heightmap?.fullGrid?.height);
+  const hu16 = map?.heightmap?.heightsU16Full;
+  if (Number.isFinite(hw) && Number.isFinite(hh) && hw > 1 && hh > 1 && (hu16 instanceof Uint16Array) && hu16.length >= hw * hh) {
+    return { w: hw | 0, h: hh | 0, u16: hu16 };
+  }
+  const w = Number(map?.grid?.width);
+  const h = Number(map?.grid?.height);
+  const u16 = map?.data?.heightsU16;
+  return { w: (w | 0) || 2, h: (h | 0) || 2, u16: (u16 instanceof Uint16Array) ? u16 : new Uint16Array(Math.max(4, ((w | 0) || 2) * ((h | 0) || 2))) };
+}
 
 function pickCellFromWorld(map, x, z) {
-  const b = map.bounds;
-  const w = map.grid.width;
-  const h = map.grid.height;
+  const b = heightmapXYBounds(map);
+  const src = heightmapSampleSource(map);
+  const w = src.w;
+  const h = src.h;
   const u = (x - b.minX) / Math.max(1e-6, (b.maxX - b.minX));
-  const v = (z - b.minY) / Math.max(1e-6, (b.maxY - b.minY));
+  // Heightmap storage is row-major, top-to-bottom (north -> south).
+  // Our world Z increases north (lat increases), so "top row" corresponds to maxY.
+  const v = (b.maxY - z) / Math.max(1e-6, (b.maxY - b.minY));
   const ix = Math.round(clamp(u, 0, 1) * (w - 1));
   const iy = Math.round(clamp(v, 0, 1) * (h - 1));
   return { ix, iy };
 }
 
 function heightAtCell(map, ix, iy) {
-  const w = map.grid.width;
-  const h = map.grid.height;
+  const src = heightmapSampleSource(map);
+  const w = src.w;
+  const h = src.h;
   const x = clamp(ix, 0, w - 1);
   const y = clamp(iy, 0, h - 1);
-  const u16 = map.data.heightsU16[y * w + x] || 0;
+  const u16 = src.u16[y * w + x] || 0;
   const height01 = u16 / 65535.0;
-  return map.bounds.minZ + height01 * (map.bounds.maxZ - map.bounds.minZ);
+  const s = Number(map?._elevation?.heightScale ?? 1.0);
+  const hs = (Number.isFinite(s) && s > 0) ? s : 1.0;
+  return map.bounds.minZ + height01 * (map.bounds.maxZ - map.bounds.minZ) * hs;
+}
+
+function computeHeightmapMeterBoundsFromBbox(map, originLonLat) {
+  const bb = map?.heightmap?.bbox;
+  const olon = Number(originLonLat?.[0]);
+  const olat = Number(originLonLat?.[1]);
+  if (!bb || !Number.isFinite(olon) || !Number.isFinite(olat)) return null;
+  const minLon = Number(bb.minLon);
+  const minLat = Number(bb.minLat);
+  const maxLon = Number(bb.maxLon);
+  const maxLat = Number(bb.maxLat);
+  if (![minLon, minLat, maxLon, maxLat].every((v) => Number.isFinite(v))) return null;
+  const [x0, z0] = projectLonLatMeters(minLon, minLat, olon, olat);
+  const [x1, z1] = projectLonLatMeters(maxLon, maxLat, olon, olat);
+  const out = {
+    minX: Math.min(x0, x1),
+    maxX: Math.max(x0, x1),
+    minY: Math.min(z0, z1),
+    maxY: Math.max(z0, z1),
+    originLonLat: [olon, olat],
+  };
+  if (!map.heightmap) map.heightmap = {};
+  map.heightmap.meterBounds = out;
+  return out;
+}
+
+function computeMeterBoundsFromWgs84Bbox(bb, originLonLat) {
+  const olon = Number(originLonLat?.[0]);
+  const olat = Number(originLonLat?.[1]);
+  if (!bb || !Number.isFinite(olon) || !Number.isFinite(olat)) return null;
+  const minLon = Number(bb.minLon);
+  const minLat = Number(bb.minLat);
+  const maxLon = Number(bb.maxLon);
+  const maxLat = Number(bb.maxLat);
+  if (![minLon, minLat, maxLon, maxLat].every((v) => Number.isFinite(v))) return null;
+
+  // Project all 4 corners; equirectangular approximation is fine at state scale for "background plane" use.
+  const p0 = projectLonLatMeters(minLon, minLat, olon, olat);
+  const p1 = projectLonLatMeters(minLon, maxLat, olon, olat);
+  const p2 = projectLonLatMeters(maxLon, minLat, olon, olat);
+  const p3 = projectLonLatMeters(maxLon, maxLat, olon, olat);
+  const xs = [p0[0], p1[0], p2[0], p3[0]];
+  const ys = [p0[1], p1[1], p2[1], p3[1]];
+  return {
+    minX: Math.min(...xs),
+    maxX: Math.max(...xs),
+    minY: Math.min(...ys),
+    maxY: Math.max(...ys),
+    originLonLat: [olon, olat],
+  };
+}
+
+function heightmapXYBounds(map) {
+  const preferDem = !!map?._elevation?.useDemBboxForSampling;
+  const mb = map?.heightmap?.meterBounds;
+  if (preferDem && mb && Number.isFinite(mb.minX) && Number.isFinite(mb.maxX) && Number.isFinite(mb.minY) && Number.isFinite(mb.maxY)) {
+    // If the world bounds extend beyond the DEM coverage, using DEM bounds for UV mapping makes elevation
+    // affect only a "portion" of the map (outside clamps to edge samples). In that case, prefer world bounds
+    // so the DEM is stretched to cover the whole map, unless the world bounds were explicitly fitted to the DEM.
+    const b = map?.bounds;
+    const fitted = !!map?._elevation?.fitWorldXYToDemBbox;
+    const containsWorld = !!b
+      && Number.isFinite(b.minX) && Number.isFinite(b.maxX) && Number.isFinite(b.minY) && Number.isFinite(b.maxY)
+      && b.minX >= mb.minX && b.maxX <= mb.maxX
+      && b.minY >= mb.minY && b.maxY <= mb.maxY;
+    if (fitted || containsWorld) return mb;
+  }
+  return map.bounds;
 }
 
 function heightAtWorld(map, x, z) {
-  const b = map.bounds;
-  const w = map.grid.width;
-  const h = map.grid.height;
+  const b = heightmapXYBounds(map);
+  const src = heightmapSampleSource(map);
+  const w = src.w;
+  const h = src.h;
   const du = Math.max(1e-6, (b.maxX - b.minX));
   const dv = Math.max(1e-6, (b.maxY - b.minY));
   const u = clamp((x - b.minX) / du, 0, 1);
-  const v = clamp((z - b.minY) / dv, 0, 1);
+  // Heightmap rows are stored top-to-bottom (north -> south), so v=0 should map to maxY.
+  const v = clamp((b.maxY - z) / dv, 0, 1);
   const fx = u * (w - 1);
   const fy = v * (h - 1);
   const x0 = Math.floor(fx);
@@ -97,6 +316,78 @@ function appendBoundsOutlineLines(outVerts, b, y = 0.12) {
   outVerts.push(dx, y, dz, ax, y, az);
 }
 
+function pointInPolyXZFlat(px, pz, ringXZ) {
+  // Ray-cast on +X. ringXZ is flat [x0,z0,x1,z1,...] (not necessarily closed).
+  const n = Math.floor((ringXZ?.length || 0) / 2);
+  if (n < 3) return false;
+  let inside = false;
+  for (let i = 0, j = n - 1; i < n; j = i++) {
+    const xi = ringXZ[i * 2 + 0], zi = ringXZ[i * 2 + 1];
+    const xj = ringXZ[j * 2 + 0], zj = ringXZ[j * 2 + 1];
+    // Edge crosses horizontal line at pz?
+    const intersect = ((zi > pz) !== (zj > pz))
+      && (px < ((xj - xi) * (pz - zi)) / ((zj - zi) || 1e-12) + xi);
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function buildWaterMaskForTerrainGrid(polygons, b, gridW, gridH) {
+  const w = Math.max(2, gridW | 0);
+  const h = Math.max(2, gridH | 0);
+  const mask = new Uint8Array(w * h);
+  if (!Array.isArray(polygons) || polygons.length === 0) return mask;
+  const minX = Number(b?.minX) || 0;
+  const maxX = Number(b?.maxX) || 0;
+  const minZ = Number(b?.minY) || 0;
+  const maxZ = Number(b?.maxY) || 0;
+  const sizeX = maxX - minX;
+  const sizeZ = maxZ - minZ;
+  if (!Number.isFinite(sizeX) || !Number.isFinite(sizeZ) || sizeX <= 0 || sizeZ <= 0) return mask;
+
+  // Cap work for safety; water datasets can be huge. Keep the biggest polygons first (bbox area proxy).
+  const polys = polygons
+    .slice()
+    .sort((a, c) => {
+      const ab = a?.bbox, cb = c?.bbox;
+      const aa = ab ? Math.abs((ab[2] - ab[0]) * (ab[3] - ab[1])) : 0;
+      const ca = cb ? Math.abs((cb[2] - cb[0]) * (cb[3] - cb[1])) : 0;
+      return ca - aa;
+    })
+    .slice(0, 6000);
+
+  const clampI = (v, lo, hi) => Math.max(lo, Math.min(hi, v | 0));
+  for (const p of polys) {
+    const ring = p?.ringXZ;
+    const bb = p?.bbox;
+    if (!(ring instanceof Float32Array) || !bb) continue;
+    const pMinX = Number(bb[0]), pMinZ = Number(bb[1]), pMaxX = Number(bb[2]), pMaxZ = Number(bb[3]);
+    if (![pMinX, pMinZ, pMaxX, pMaxZ].every((v) => Number.isFinite(v))) continue;
+    // Overlap test vs terrain bounds
+    if (pMaxX < minX || pMinX > maxX || pMaxZ < minZ || pMinZ > maxZ) continue;
+
+    const ix0 = clampI(Math.floor(((Math.max(pMinX, minX) - minX) / sizeX) * (w - 1)), 0, w - 1);
+    const ix1 = clampI(Math.ceil(((Math.min(pMaxX, maxX) - minX) / sizeX) * (w - 1)), 0, w - 1);
+    // Z -> iy uses inverted mapping: iy=0 is maxZ (north), iy=h-1 is minZ (south)
+    const iy0 = clampI(Math.floor(((maxZ - Math.min(pMaxZ, maxZ)) / sizeZ) * (h - 1)), 0, h - 1);
+    const iy1 = clampI(Math.ceil(((maxZ - Math.max(pMinZ, minZ)) / sizeZ) * (h - 1)), 0, h - 1);
+    if (ix1 < ix0 || iy1 < iy0) continue;
+
+    for (let iy = iy0; iy <= iy1; iy++) {
+      const v = (h <= 1) ? 0 : iy / (h - 1);
+      const z = maxZ - v * sizeZ;
+      for (let ix = ix0; ix <= ix1; ix++) {
+        const u = (w <= 1) ? 0 : ix / (w - 1);
+        const x = minX + u * sizeX;
+        if (pointInPolyXZFlat(x, z, ring)) {
+          mask[iy * w + ix] = 1;
+        }
+      }
+    }
+  }
+  return mask;
+}
+
 function ensureRightDock(uiRoot) {
   let dock = uiRoot.querySelector('.rightDock');
   if (dock) return /** @type {HTMLDivElement} */ (dock);
@@ -135,9 +426,49 @@ export class EditorApp {
     this.camera.attach(canvas);
 
     this.terrain = new TerrainRenderer(this.gl);
+    this.water = new WaterRenderer(this.gl);
+    // Simple ocean plane (flat). Useful as a background "ocean fill" for coastal regions.
+    // It can coexist with OSM water polygons (rivers/lakes/bays) which render on top.
+    this._water = {
+      enabled: false,
+      levelY: 0.0,
+      opacity: 0.55,
+      padFactor: 0.06,
+      padMeters: 0,
+      padWestMeters: 0,
+      padEastMeters: 0,
+      padSouthMeters: 0,
+      padNorthMeters: 0,
+    };
+    // Optional world-scale bounds override used ONLY for visuals like the ocean plane.
+    // Keep terrain mesh + height sampling tied to dataset/DEM bounds to avoid stretching.
+    this._worldBoundsOverride = null; // { minX,maxX,minY,maxY,minZ,maxZ } | null
+    // Tracks whether an OSM water dataset is loaded (for UI hints / debug).
+    this._hasOsmWater = false;
+    // Cached water polygons (projected to XZ meters) used to flatten terrain under water.
+    this._activeWaterPolygons = null; // Array<{ ringXZ: Float32Array, bbox: [number,number,number,number] }> | null
+    this._activeWaterLevelY = 0.0;
+    // OSM water (polygons + shorelines + waterways)
+    this.osmWater = new WaterMeshRenderer(this.gl);
+    this.osmWaterShoreline = new LinesRenderer(this.gl);
+    this.osmWaterways = new InstancedBoxRenderer(this.gl);
     this.osmLines = new LinesRenderer(this.gl);
+    // Separate line layer so large-scale outlines (e.g. Virginia state boundary) can be styled independently.
+    this.osmLinesState = new LinesRenderer(this.gl);
     this.osmRoads = new InstancedBoxRenderer(this.gl);
+    this.osmRails = new InstancedBoxRenderer(this.gl);
+    this.osmBarriers = new InstancedBoxRenderer(this.gl);
+    this.osmPowerLines = new LinesRenderer(this.gl);
+    this.osmTrees = new InstancedBoxRenderer(this.gl);
     this.osmBuildings = new InstancedBoxRenderer(this.gl);
+    this.osmBuildingsTiles = new InstancedBoxTilesRenderer(this.gl);
+    this.osmBuildingsTilesFar = new InstancedBoxTilesRenderer(this.gl);
+    this.osmBuildingsTilesSuperFar = new InstancedBoxTilesRenderer(this.gl);
+    this.osmProps = new InstancedBoxRenderer(this.gl);
+    this.osmBuildingsExtruded = new ExtrudedBuildingsRenderer(this.gl);
+    this.indoorDebugLines = new LinesRenderer(this.gl);
+    this._datasetBuildingsExtrude = { enabled: false, maxBuildings: 12000 };
+    this._activeBuildingsMode = 'boxes'; // boxes | tiles | tiles_lod | extruded
     this.instances = new InstancedBoxRenderer(this.gl);
     this.playerViz = new InstancedBoxRenderer(this.gl);
     this._datasetManifest = null;
@@ -145,7 +476,69 @@ export class EditorApp {
     this._datasetCache = new Map(); // id -> { positions, bounds }
     this._datasetBuildingsCache = new Map(); // id -> { instances, bounds, buildingCount }
     this._datasetRoadsCache = new Map(); // id@origin -> { instances, bounds, segmentCount }
+    this._datasetRoadLabelsCache = new Map(); // id@origin -> { labels, bounds, labelCount }
+    this._datasetRailsCache = new Map(); // id@origin -> { instances, bounds, segmentCount }
+    this._datasetBarriersCache = new Map(); // id@origin -> { instances, bounds, segmentCount }
+    this._datasetPowerLinesCache = new Map(); // id@origin -> { positions, bounds, segmentCount }
+    this._datasetTreesCache = new Map(); // id@origin -> { instances, bounds, treeCount }
+    this._datasetPropsCache = new Map(); // id@origin -> { instances, bounds, propCount }
+    this._datasetWaterCache = new Map(); // id@origin -> { waterMesh, shoreline, waterways, bounds, polygonCount, segmentCount }
     this._datasetOriginByDatasetId = new Map(); // datasetId -> [originLon, originLat]
+    this._activeDatasetBuildingFootprints = []; // [{ ringXZ, centerXZ, minY, maxY, color }]
+    /** @type {{ x: number, z: number, dirX: number, dirZ: number, text: string, kind: string, priority: number, isRef: boolean }[]} */
+    this._activeRoadLabels = [];
+    this._labels = {
+      enabled: true,
+      bakeToTerrain: false,
+      maxDraw: 280,
+      cellPx: 90,
+      minPolylineMeters: 40,
+      minSegmentMeters: 3,
+      preferRef: false,
+      terrainTexSize: 2048,
+      terrainMaxDraw: 5000,
+    };
+    this._labelCanvas = /** @type {HTMLCanvasElement|null} */ (uiRoot.querySelector('#labelCanvas'));
+    if (!this._labelCanvas) {
+      this._labelCanvas = /** @type {HTMLCanvasElement} */ (el('canvas', { id: 'labelCanvas' }));
+      this._labelCanvas.style.position = 'fixed';
+      this._labelCanvas.style.inset = '0';
+      this._labelCanvas.style.zIndex = '15';
+      this._labelCanvas.style.pointerEvents = 'none';
+      this._labelCanvas.style.width = '100vw';
+      this._labelCanvas.style.height = '100vh';
+      uiRoot.appendChild(this._labelCanvas);
+    }
+    this._labelCtx = /** @type {CanvasRenderingContext2D|null} */ (this._labelCanvas.getContext('2d'));
+    this._labelsTerrainCanvas = null;
+    this._labelsTerrainCtx = null;
+    // One-shot "preferred spawn" framing for certain large regional templates.
+    // This avoids always framing the dataset's full extent (often centers on a less-interesting area).
+    this._didInitialDatasetFrame = false;
+
+    // Indoor generation (MVP): deterministic per-building, debug visualization only for now.
+    this._indoors = {
+      enabled: false,
+      debug: false,
+      seed: 'indoors_v1',
+      radiusMeters: 140,
+      maxBuildings: 60,
+    };
+    this._indoorsCache = new Map(); // buildingIdU32 -> floorplan
+    this._indoorsLastDebugUpdateMs = 0;
+    this._inspect = { enabled: true, nearestBuilding: null };
+
+    // Elevation remap:
+    // - DEM heightmaps include a WGS84 bbox in meta.bbox
+    // - map.bounds may be padded/squared for UX, which breaks sampling if we use bounds->UV mapping
+    // - so we optionally sample using DEM bbox projected to meters around originLonLat
+    this._elevation = {
+      useDemBboxForSampling: true,
+      fitWorldXYToDemBbox: true,
+      heightScale: 1.0,
+      autoLoadDem: true,
+      maxTerrainGrid: 256,
+    };
     this._datasetStreaming = {
       enabled: true,
       chunkSizeMeters: 800,
@@ -154,17 +547,60 @@ export class EditorApp {
       radiusChunksBuildings: 10,
       updateEveryMs: 200,
     };
+    // "Full world" mode: prefer eventually loading all tile chunks (instead of camera-radius only).
+    // This can use a lot of memory for big metros; keep it opt-in.
+    this._datasetFullWorld = {
+      enabled: false,
+    };
+    // Adaptive streaming budget controller (simple EMA on frame time).
+    // Goal: load more when FPS is good, back off when it's not.
+    this._streamBudget = {
+      emaFrameMs: 16.7,
+      lastAdjustMs: 0,
+      enabled: true,
+    };
     this._activeDatasetStreamState = null;
+    this._buildingTilesStreamer = null;
+    this._buildingTilesStreamerFar = null;
+    this._buildingTilesStreamerSuperFar = null;
+    this._buildingFootprintsTilesStreamer = null;
     this._datasetLoadStatus = {
       phase: 'idle', // idle | loading | loaded | error
       datasetId: '',
       message: '',
       roadsCount: 0,
+      railCount: 0,
+      barrierCount: 0,
+      powerLineCount: 0,
+      treeCount: 0,
       buildingsCount: 0,
+      propsCount: 0,
       lastError: '',
     };
 
     this.map = null;
+
+    // High-signal visuals (ported from the full viewer)
+    this.sky = new SkyRenderer(this.gl);
+    this.postfx = new PostFxRenderer(this.gl);
+    this._sky = {
+      enabled: true,
+      topColor: [0.20, 0.35, 0.65],
+      bottomColor: [0.60, 0.70, 0.82],
+      sunIntensity: 1.0,
+      starIntensity: 0.0,
+    };
+    this._postfx = {
+      enabled: true,
+      exposure: 1.0,
+      avgLum: 1.0,
+      enableAutoExposure: false,
+      autoExposureSpeed: 1.5,
+      enableBloom: false,
+      bloomStrength: 0.6,
+      bloomThreshold: 50.0,
+      bloomRadius: 2.0,
+    };
 
     // Debug: add ?debugBounds=1 to URL to draw a bounds outline and expose metrics on globalThis.
     this._debugBounds = false;
@@ -183,6 +619,8 @@ export class EditorApp {
     this.player = new PlayerController({
       getHeightAtXY: (x, y) => this._heightAtXY(x, y),
     });
+    // Gameplay mouse-look uses Pointer Lock; Esc exits gameplay and releases it.
+    this._pointerLockActive = false;
 
     // Editor state
     // Tooling/UI
@@ -202,9 +640,170 @@ export class EditorApp {
     this._dockRight.style.display = 'block';
     this._dockLeft.style.display = 'block';
     this._dockBottom.style.display = 'block';
+
+    this._cityLabelEl = /** @type {HTMLDivElement|null} */ (uiRoot.querySelector('#cityLabel'));
+    if (!this._cityLabelEl) {
+      this._cityLabelEl = /** @type {HTMLDivElement} */ (el('div', { id: 'cityLabel', class: 'hudCityLabel' }, []));
+      uiRoot.appendChild(this._cityLabelEl);
+    }
+    this._hudCityTextEl = null;
+    this._hudCompassEl = null;
+    this._hudCompassNeedleEl = null;
+    this._hudHeadingDeg = null;
+    this._ensureCityLabelHud();
     this._buildDockUi();
+    this._updateCityLabel();
 
     this._attachInput();
+  }
+
+  _enterGameplay() {
+    this.gameplayEnabled = true;
+    this.appMode = 'gameplay';
+    // Ensure the editor camera isn't left "dragging" when switching modes.
+    try { this.camera._dragging = false; } catch { /* ignore */ }
+    try { this._renderEditorUi(); } catch { /* ignore */ }
+  }
+
+  _exitGameplay() {
+    this.gameplayEnabled = false;
+    this.appMode = 'editor';
+    this._pointerLockActive = false;
+    if (this._lookDrag) this._lookDrag.active = false;
+    try { if (document?.pointerLockElement) document.exitPointerLock(); } catch { /* ignore */ }
+    try { this._renderEditorUi(); } catch { /* ignore */ }
+  }
+
+  _applyWaterFromMapBounds() {
+    const b = this._worldBoundsOverride || this.map?.bounds;
+    if (!b) return;
+    try {
+      this.water.levelY = Number(this._water?.levelY ?? 0.0) || 0.0;
+      this.water.opacity = Number(this._water?.opacity ?? 0.55) || 0.55;
+      this.water.setBoundsFromMapBounds(b, {
+        padFactor: Number(this._water?.padFactor ?? 0.06) || 0.06,
+        padMeters: Number(this._water?.padMeters ?? 0) || 0,
+        padWestMeters: Number(this._water?.padWestMeters ?? 0) || 0,
+        padEastMeters: Number(this._water?.padEastMeters ?? 0) || 0,
+        padSouthMeters: Number(this._water?.padSouthMeters ?? 0) || 0,
+        padNorthMeters: Number(this._water?.padNorthMeters ?? 0) || 0,
+      });
+    } catch { /* ignore */ }
+  }
+
+  _applyTerrainWaterMask() {
+    try {
+      if (!this.map || !this.terrain?.ready) return;
+      const w = Math.max(2, Number(this.map?.grid?.width) || 0);
+      const h = Math.max(2, Number(this.map?.grid?.height) || 0);
+      const polys = this._activeWaterPolygons;
+      if (!Array.isArray(polys) || polys.length === 0) {
+        this.terrain.clearWaterMask();
+        return;
+      }
+      this.terrain.setWaterLevelY(Number(this._activeWaterLevelY) || 0.0);
+      const mask = buildWaterMaskForTerrainGrid(polys, this.map.bounds, w, h);
+      this.terrain.uploadWaterMask(w, h, mask);
+    } catch { /* ignore */ }
+  }
+
+  _computeCityLabelText() {
+    const mapName = String(this.map?.name || '').trim();
+    const dsId = (this.map?.dataset?.enabled && this.map?.dataset?.datasetId) ? String(this.map.dataset.datasetId) : '';
+
+    // Prefer dataset label (usually encodes the city), but fall back to map name.
+    if (dsId && Array.isArray(this._datasetManifest)) {
+      const entry = this._datasetManifest.find((d) => String(d?.id || '') === dsId) || null;
+      const dsLabel = String(entry?.label || '').trim();
+      const city = extractCityFromDatasetLabel(dsLabel);
+      const pretty = prettyRegionFromDataset(dsId, city);
+      if (pretty) {
+        const ol = this._datasetOriginByDatasetId?.get(dsId) || null;
+        const tx = Number(this.camera?.target?.[0]);
+        const tz = Number(this.camera?.target?.[2]);
+        const dyn = hamptonRoadsCityAtXZ(tx, tz, ol);
+        if (dyn) return dyn;
+        return pretty;
+      }
+      if (city) return city;
+      if (dsLabel) return dsLabel;
+      return dsId;
+    }
+
+    if (mapName) return mapName;
+    if (dsId) return dsId;
+    return '';
+  }
+
+  _ensureCityLabelHud() {
+    const eln = this._cityLabelEl;
+    if (!eln) return;
+
+    // If the label was created as a plain div (or has been overwritten), rebuild a stable structure:
+    // [text scroll area] [compass]
+    let textEl = /** @type {HTMLDivElement|null} */ (eln.querySelector('.hudCityText'));
+    let compassEl = /** @type {HTMLDivElement|null} */ (eln.querySelector('.hudCompass'));
+    let needleEl = /** @type {HTMLDivElement|null} */ (eln.querySelector('.hudCompassNeedle'));
+
+    if (!textEl || !compassEl || !needleEl) {
+      const existingText = String(eln.textContent || '').trim();
+      try { clear(eln); } catch { /* ignore */ }
+
+      textEl = /** @type {HTMLDivElement} */ (el('div', { class: 'hudCityText' }, []));
+      textEl.textContent = existingText;
+
+      needleEl = /** @type {HTMLDivElement} */ (el('div', { class: 'hudCompassNeedle' }, []));
+      const nEl = el('div', { class: 'hudCompassN' }, ['N']);
+      compassEl = /** @type {HTMLDivElement} */ (el('div', { class: 'hudCompass', title: 'Heading' }, [needleEl, nEl]));
+
+      eln.appendChild(textEl);
+      eln.appendChild(compassEl);
+    }
+
+    this._hudCityTextEl = textEl;
+    this._hudCompassEl = compassEl;
+    this._hudCompassNeedleEl = needleEl;
+  }
+
+  _computeHeadingDegFromCamera() {
+    // Convention: 0° = +Z (north), 90° = +X (east).
+    const cam = this.camera;
+    if (!cam || !cam.position || !cam.target) return 0;
+    const fx = Number(cam.target[0]) - Number(cam.position[0]);
+    const fz = Number(cam.target[2]) - Number(cam.position[2]);
+    if (!Number.isFinite(fx) || !Number.isFinite(fz)) return 0;
+    const l = Math.hypot(fx, fz);
+    if (l < 1e-6) return 0;
+    const rad = Math.atan2(fx / l, fz / l);
+    return normDeg360((rad * 180) / Math.PI);
+  }
+
+  _updateHudCompass(nowMs) {
+    const needle = this._hudCompassNeedleEl;
+    if (!needle) return;
+    const deg = this._computeHeadingDegFromCamera();
+    const prev = this._hudHeadingDeg;
+    if (typeof prev === 'number' && angularDiffDeg(deg, prev) < 0.35) return;
+
+    this._hudHeadingDeg = deg;
+    needle.style.transform = `translate(-50%, -100%) rotate(${deg}deg)`;
+    const ce = this._hudCompassEl;
+    if (ce) ce.title = `Heading ${Math.round(deg)}° (${cardinal8FromDeg(deg)})`;
+  }
+
+  _updateCityLabel() {
+    const eln = this._cityLabelEl;
+    if (!eln) return;
+    this._ensureCityLabelHud();
+    const txt = this._computeCityLabelText();
+    const tEl = this._hudCityTextEl || eln;
+    tEl.textContent = txt;
+    eln.style.display = txt ? 'flex' : 'none';
+    // Subtle scaling so the label feels responsive without being jumpy.
+    const d = Math.max(1e-3, Number(this.camera?._dist) || 0);
+    const t = clamp((Math.log(d) - Math.log(30)) / (Math.log(8000) - Math.log(30)), 0, 1);
+    const px = Math.round(16 - t * 4); // 16px (close) -> 12px (far)
+    eln.style.fontSize = `${px}px`;
   }
 
   async _ensureDatasetManifestLoaded() {
@@ -226,6 +825,12 @@ export class EditorApp {
   _bindKeys() {
     window.addEventListener('keydown', (e) => {
       this._keys.add(e.code);
+      // Exit gameplay even if the mouse is captured (pointer lock).
+      if (this.gameplayEnabled && e.code === 'Escape') {
+        try { e.preventDefault(); } catch { /* ignore */ }
+        try { this._exitGameplay(); } catch { /* ignore */ }
+        return;
+      }
       // Gameplay camera toggle
       if (this.gameplayEnabled && (e.code === 'KeyV')) {
         try { this.player.toggleViewMode(); } catch { /* ignore */ }
@@ -243,16 +848,20 @@ export class EditorApp {
 
   _heightAtXY(x, y) {
     if (!this.map) return 0;
-    const w = this.map.grid.width;
-    const h = this.map.grid.height;
-    const b = this.map.bounds;
+    const src = heightmapSampleSource(this.map);
+    const w = src.w;
+    const h = src.h;
+    const b = heightmapXYBounds(this.map);
     const u = (x - b.minX) / Math.max(1e-6, (b.maxX - b.minX));
-    const v = (y - b.minY) / Math.max(1e-6, (b.maxY - b.minY));
+    // Heightmap rows are stored top-to-bottom (north -> south), so v=0 should map to maxY.
+    const v = (b.maxY - y) / Math.max(1e-6, (b.maxY - b.minY));
     const ix = Math.round(clamp(u, 0, 1) * (w - 1));
     const iy = Math.round(clamp(v, 0, 1) * (h - 1));
-    const u16 = this.map.data.heightsU16[iy * w + ix] || 0;
+    const u16 = src.u16[iy * w + ix] || 0;
     const h01 = u16 / 65535.0;
-    return b.minZ + h01 * (b.maxZ - b.minZ);
+    const s = Number(this.map?._elevation?.heightScale ?? 1.0);
+    const hs = (Number.isFinite(s) && s > 0) ? s : 1.0;
+    return this.map.bounds.minZ + h01 * (this.map.bounds.maxZ - this.map.bounds.minZ) * hs;
   }
 
   _attachInput() {
@@ -261,6 +870,38 @@ export class EditorApp {
 
     // Gameplay look drag state (RMB)
     this._lookDrag = { active: false, x: 0, y: 0 };
+
+    // Pointer lock state for gameplay mouse-look.
+    document.addEventListener('pointerlockchange', () => {
+      this._pointerLockActive = (document.pointerLockElement === this.canvas);
+    });
+
+    // Capture-phase handlers to suppress editor camera orbit listeners while in gameplay.
+    // (Camera.attach() adds its listeners before EditorApp._attachInput().)
+    this.canvas.addEventListener('pointerdown', (e) => {
+      if (!this.gameplayEnabled) return;
+      // LMB captures mouse for FPS-style look.
+      if (e.button === 0) {
+        try { e.preventDefault(); } catch { /* ignore */ }
+        try { e.stopImmediatePropagation(); } catch { /* ignore */ }
+        try { this.canvas.requestPointerLock(); } catch { /* ignore */ }
+        return;
+      }
+      // Suppress RMB orbit in gameplay (mouse is for look).
+      if (e.button === 2) {
+        try { e.preventDefault(); } catch { /* ignore */ }
+        try { e.stopImmediatePropagation(); } catch { /* ignore */ }
+      }
+    }, { capture: true });
+
+    this.canvas.addEventListener('pointermove', (e) => {
+      if (!this.gameplayEnabled) return;
+      if (document.pointerLockElement === this.canvas) {
+        try { this.player.look(e.movementX || 0, e.movementY || 0); } catch { /* ignore */ }
+        try { e.preventDefault(); } catch { /* ignore */ }
+        try { e.stopImmediatePropagation(); } catch { /* ignore */ }
+      }
+    }, { capture: true });
 
     this.canvas.addEventListener('pointermove', (e) => {
       this._pointer.x = e.clientX;
@@ -382,6 +1023,9 @@ export class EditorApp {
           this.map.data.paintMaskRgba = gen.paintMaskRgba;
           this.map.data.instances = gen.instances;
           this.terrain.setBounds(this.map.bounds);
+          try {
+            this._applyWaterFromMapBounds();
+          } catch { /* ignore */ }
           this.terrain.uploadHeightU16(this.map.grid.width, this.map.grid.height, this.map.data.heightsU16);
           this.terrain.uploadMaskRgba(this.map.grid.width, this.map.grid.height, this.map.data.paintMaskRgba);
           this._rebuildInstanceBuffer();
@@ -392,11 +1036,29 @@ export class EditorApp {
       const spawnBtn = el('button', {
         onclick: () => {
           if (!this.map) return;
-          const x = (this.map.bounds.minX + this.map.bounds.maxX) * 0.5;
-          const y = (this.map.bounds.minY + this.map.bounds.maxY) * 0.5;
-          this.player.spawnAt(x, y);
-          this.appMode = 'gameplay';
-          this.gameplayEnabled = true;
+          const b = this.map.bounds;
+          const cx = (b.minX + b.maxX) * 0.5;
+          const cy = (b.minY + b.maxY) * 0.5;
+
+          // Prefer spawning at Virginia Beach when a real-world dataset origin is available.
+          // (Virginia Beach, VA) WGS84: lat 36.8529, lon -75.9780
+          let sx = cx;
+          let sy = cy;
+          const dsId = (this.map?.dataset?.enabled && this.map?.dataset?.datasetId) ? String(this.map.dataset.datasetId) : '';
+          const originLonLat = dsId ? (this._datasetOriginByDatasetId.get(dsId) || null) : null;
+          const olon = Number(originLonLat?.[0]);
+          const olat = Number(originLonLat?.[1]);
+          if (Number.isFinite(olon) && Number.isFinite(olat)) {
+            const [x, y] = projectLonLatMeters(-75.9780, 36.8529, olon, olat);
+            // Only use the VB spawn if it lands inside the current map bounds; otherwise keep center spawn.
+            if (x >= b.minX && x <= b.maxX && y >= b.minY && y <= b.maxY) {
+              sx = x;
+              sy = y;
+            }
+          }
+
+          this.player.spawnAt(sx, sy);
+          this._enterGameplay();
           this.player.setViewMode('third'); // default
           // Avoid accidental edits while in gameplay mode + keep LMB orbit available.
           try { this._setTool('navigate'); } catch { /* ignore */ }
@@ -415,8 +1077,8 @@ export class EditorApp {
       const gameplayBtn = el('button', {
         class: this.gameplayEnabled ? 'danger' : '',
         onclick: () => {
-          this.gameplayEnabled = !this.gameplayEnabled;
-          this.appMode = this.gameplayEnabled ? 'gameplay' : 'editor';
+          if (this.gameplayEnabled) this._exitGameplay();
+          else this._enterGameplay();
           this._renderEditorUi();
         },
       }, [this.gameplayEnabled ? 'Exit gameplay' : 'Gameplay']);
@@ -439,7 +1101,9 @@ export class EditorApp {
         el('div', { class: 'row', style: { marginTop: '8px' } }, [spawnBtn, gameplayBtn]),
         el('div', { class: 'row', style: { marginTop: '8px' } }, [viewBtn]),
         el('div', { class: 'muted', style: { marginTop: '8px', whiteSpace: 'pre-line' } }, [
-          'Gameplay: WASD move, Shift run. Character is a placeholder cube until assets exist.\n' +
+          'Gameplay: WASD move, Shift run. Click the 3D view to capture mouse and look around.\n' +
+          'Press Esc to exit gameplay (works even with mouse captured). V toggles view, Tab toggles shoulder.\n' +
+          'Character is a placeholder cube until assets exist.\n' +
           (() => {
             const p = this.player?.pos;
             const on = !!this.player?.enabled;
@@ -467,9 +1131,182 @@ export class EditorApp {
         oninput: (e) => { this.heightDelta = Number(e.target.value) || 1200; },
       });
 
+      const demToggle = el('label', { class: 'muted', style: { display: 'flex', gap: '8px', alignItems: 'center', marginTop: '12px' } }, [
+        el('input', {
+          type: 'checkbox',
+          checked: !!this._elevation?.useDemBboxForSampling,
+          onchange: async (e) => {
+            this._elevation.useDemBboxForSampling = !!e.target.checked;
+            const cur = (this.map?.dataset?.enabled && this.map?.dataset?.datasetId) ? String(this.map.dataset.datasetId) : '';
+            try { await this._setDataset(cur); } catch { /* ignore */ }
+          },
+        }),
+        el('span', {}, ['Use DEM bbox for elevation mapping']),
+      ]);
+
+      const autoDemToggle = el('label', { class: 'muted', style: { display: 'flex', gap: '8px', alignItems: 'center', marginTop: '10px' } }, [
+        el('input', {
+          type: 'checkbox',
+          checked: this._elevation?.autoLoadDem !== false,
+          onchange: async (e) => {
+            this._elevation.autoLoadDem = !!e.target.checked;
+            const cur = (this.map?.dataset?.enabled && this.map?.dataset?.datasetId) ? String(this.map.dataset.datasetId) : '';
+            try { if (cur) await this._setDataset(cur); } catch { /* ignore */ }
+            try { this._renderEditorUi(); } catch { /* ignore */ }
+          },
+        }),
+        el('span', {}, ['Auto-load DEM when available']),
+      ]);
+
+      const heightScaleInput = el('input', {
+        type: 'range',
+        min: '0.5',
+        max: '8',
+        step: '0.1',
+        value: String(Number(this._elevation?.heightScale ?? 1.0)),
+        onchange: async (e) => {
+          const v = Number(e.target.value);
+          this._elevation.heightScale = (Number.isFinite(v) && v > 0) ? v : 1.0;
+          try { if (this.map) this.map._elevation = this._elevation; } catch { /* ignore */ }
+          try { this.terrain.setHeightScale(this._elevation.heightScale); } catch { /* ignore */ }
+          // Re-load current dataset so grounding uses the same scale as the terrain mesh.
+          const cur = (this.map?.dataset?.enabled && this.map?.dataset?.datasetId) ? String(this.map.dataset.datasetId) : '';
+          try { if (cur) await this._setDataset(cur); } catch { /* ignore */ }
+          try { this._renderEditorUi(); } catch { /* ignore */ }
+        },
+      });
+
+      const heightmapInfo = (() => {
+        const m = this.map;
+        const dsId = (m?.dataset?.enabled && m?.dataset?.datasetId) ? String(m.dataset.datasetId) : '';
+        const dsLine = dsId ? `Dataset: ${dsId}` : 'Dataset: none';
+        const dsMsg = String(this._datasetLoadStatus?.message || '').trim();
+        const dsMsgLine = dsMsg ? `Dataset status: ${dsMsg}` : '';
+
+        if (!m?.data?.heightsU16 || !m?.grid?.width || !m?.grid?.height) {
+          return [dsLine, dsMsgLine, 'Heightmap: not loaded'].filter(Boolean).join('\n');
+        }
+        const minZ = Number(m?.bounds?.minZ);
+        const maxZ = Number(m?.bounds?.maxZ);
+        const dz = (Number.isFinite(minZ) && Number.isFinite(maxZ)) ? (maxZ - minZ) : NaN;
+        const hs = Number(this._elevation?.heightScale ?? 1.0);
+        const bb = m?.heightmap?.bbox;
+        const bboxTxt = (bb && Number.isFinite(bb.minLon) && Number.isFinite(bb.minLat) && Number.isFinite(bb.maxLon) && Number.isFinite(bb.maxLat))
+          ? `bbox=[${bb.minLon.toFixed(4)},${bb.minLat.toFixed(4)} → ${bb.maxLon.toFixed(4)},${bb.maxLat.toFixed(4)}]`
+          : 'bbox=missing';
+        const dzTxt = Number.isFinite(dz) ? `${dz.toFixed(2)}m (effective ${(dz * ((Number.isFinite(hs) && hs > 0) ? hs : 1.0)).toFixed(2)}m @ scale ${hs.toFixed(1)})` : 'n/a';
+        const hmLine = `Heightmap: ${m.grid.width}×${m.grid.height}, range=${dzTxt}, ${bboxTxt}`;
+
+        // Helpful hint: if bbox is missing and we're still at the editor default grid, the DEM likely didn't load.
+        const hint = (!String(bboxTxt).includes('bbox=[') && m.grid.width <= 128 && m.grid.height <= 128)
+          ? 'Hint: select the dataset bundle that includes DEM (…_dem). If DEM is optional and missing, check the devtools Network tab for a 404 on the heightmap .json/.bin.'
+          : '';
+
+        return [dsLine, dsMsgLine, hmLine, hint].filter(Boolean).join('\n');
+      })();
+
+      const waterToggle = el('label', { class: 'muted', style: { display: 'flex', gap: '8px', alignItems: 'center', marginTop: '12px' } }, [
+        el('input', {
+          type: 'checkbox',
+          checked: !!this._water?.enabled,
+          onchange: (e) => {
+            this._water.enabled = !!e.target.checked;
+            try { this._applyWaterFromMapBounds(); } catch { /* ignore */ }
+            try { this._renderEditorUi(); } catch { /* ignore */ }
+          },
+        }),
+        el('span', {}, ['Ocean water (flat plane)']),
+      ]);
+      const waterOpacity = el('input', {
+        type: 'range',
+        min: '0',
+        max: '1',
+        step: '0.01',
+        value: String(Number(this._water?.opacity ?? 0.55)),
+        oninput: (e) => {
+          this._water.opacity = clamp(Number(e.target.value) || 0.55, 0, 1);
+          try { this._renderEditorUi(); } catch { /* ignore */ }
+        },
+      });
+      const oceanEastKm = el('input', {
+        type: 'range',
+        min: '0',
+        max: '200',
+        step: '1',
+        value: String(Math.round((Number(this._water?.padEastMeters ?? 0) || 0) / 1000)),
+        oninput: (e) => {
+          const km = Math.max(0, Number(e.target.value) || 0);
+          this._water.padEastMeters = km * 1000;
+          try { this._applyWaterFromMapBounds(); } catch { /* ignore */ }
+          try { this._renderEditorUi(); } catch { /* ignore */ }
+        },
+      });
+
+      const skyToggle = el('label', { class: 'muted', style: { display: 'flex', gap: '8px', alignItems: 'center', marginTop: '12px' } }, [
+        el('input', {
+          type: 'checkbox',
+          checked: !!this._sky?.enabled,
+          onchange: (e) => {
+            this._sky.enabled = !!e.target.checked;
+            try { this._renderEditorUi(); } catch { /* ignore */ }
+          },
+        }),
+        el('span', {}, ['Sky (gradient + sun)']),
+      ]);
+
+      const postfxToggle = el('label', { class: 'muted', style: { display: 'flex', gap: '8px', alignItems: 'center', marginTop: '10px' } }, [
+        el('input', {
+          type: 'checkbox',
+          checked: !!this._postfx?.enabled,
+          onchange: (e) => {
+            this._postfx.enabled = !!e.target.checked;
+            try { this._renderEditorUi(); } catch { /* ignore */ }
+          },
+        }),
+        el('span', {}, ['PostFX (tonemap + optional bloom)']),
+      ]);
+
+      const postfxExposure = el('input', {
+        type: 'range',
+        min: '0',
+        max: '3',
+        step: '0.01',
+        value: String(Number(this._postfx?.exposure ?? 1.0)),
+        oninput: (e) => {
+          this._postfx.exposure = clamp(Number(e.target.value) || 1.0, 0, 3);
+          try { this._renderEditorUi(); } catch { /* ignore */ }
+        },
+      });
+
+      const postfxBloomToggle = el('label', { class: 'muted', style: { display: 'flex', gap: '8px', alignItems: 'center', marginTop: '6px' } }, [
+        el('input', {
+          type: 'checkbox',
+          checked: !!this._postfx?.enableBloom,
+          onchange: (e) => {
+            this._postfx.enableBloom = !!e.target.checked;
+            try { this._renderEditorUi(); } catch { /* ignore */ }
+          },
+        }),
+        el('span', {}, ['Bloom']),
+      ]);
+
+      const postfxBloomStrength = el('input', {
+        type: 'range',
+        min: '0',
+        max: '2',
+        step: '0.01',
+        value: String(Number(this._postfx?.bloomStrength ?? 0.6)),
+        oninput: (e) => {
+          this._postfx.bloomStrength = clamp(Number(e.target.value) || 0.6, 0, 2);
+          try { this._renderEditorUi(); } catch { /* ignore */ }
+        },
+      });
+
       body.appendChild(el('div', { class: 'card' }, [
         el('div', { class: 'mapName' }, ['Terrain']),
-        el('div', { class: 'muted', style: { marginTop: '6px' } }, [
+        el('div', { class: 'muted', style: { marginTop: '6px', whiteSpace: 'pre-line' } }, [
+          heightmapInfo,
+          '\nTip: “Ocean water” is always flat by design. It’s great for coastal fill; disable it to see raw terrain relief.\n' +
           'Workflow:\n- Select Paint or Sculpt tool\n- LMB drag edits\n- RMB drag orbits camera',
         ]),
         el('div', { class: 'muted', style: { marginTop: '10px' } }, ['Paint kind']),
@@ -478,6 +1315,23 @@ export class EditorApp {
         radius,
         el('div', { class: 'muted', style: { marginTop: '10px' } }, [`Sculpt delta: ${this.heightDelta}`]),
         heightDelta,
+        demToggle,
+        autoDemToggle,
+        el('div', { class: 'muted', style: { marginTop: '10px' } }, [`Height scale: ${(Number(this._elevation?.heightScale ?? 1.0)).toFixed(1)}×`]),
+        heightScaleInput,
+        waterToggle,
+        el('div', { class: 'muted', style: { marginTop: '8px' } }, [`Water opacity: ${(Number(this._water?.opacity ?? 0.55)).toFixed(2)}`]),
+        waterOpacity,
+        el('div', { class: 'muted', style: { marginTop: '10px' } }, [`Ocean extent east: ${Math.round((Number(this._water?.padEastMeters ?? 0) || 0) / 1000)} km`]),
+        oceanEastKm,
+        el('div', { class: 'muted', style: { marginTop: '10px' } }, ['Visuals']),
+        skyToggle,
+        postfxToggle,
+        el('div', { class: 'muted', style: { marginTop: '8px' } }, [`PostFX exposure: ${(Number(this._postfx?.exposure ?? 1.0)).toFixed(2)}`]),
+        postfxExposure,
+        postfxBloomToggle,
+        el('div', { class: 'muted', style: { marginTop: '6px' } }, [`Bloom strength: ${(Number(this._postfx?.bloomStrength ?? 0.6)).toFixed(2)}`]),
+        postfxBloomStrength,
         el('div', { style: { marginTop: '10px' } }, [saveBtn]),
       ]));
     } else if (this.inspectorTab === 'datasets') {
@@ -497,6 +1351,32 @@ export class EditorApp {
         ...items.map((d) => el('option', { value: String(d?.id || '') }, [String(d?.label || d?.id || '')])),
       ]);
 
+      const labelsToggle = el('label', { class: 'muted', style: { display: 'flex', gap: '8px', alignItems: 'center', marginTop: '10px' } }, [
+        el('input', {
+          type: 'checkbox',
+          checked: !!this._labels?.enabled,
+          onchange: (e) => {
+            this._labels.enabled = !!e.target.checked;
+            try { this._bakeRoadLabelsToTerrainTexture(); } catch { /* ignore */ }
+            try { this._renderEditorUi(); } catch { /* ignore */ }
+          },
+        }),
+        el('span', {}, ['Road labels']),
+      ]);
+
+      const labelsBakeToggle = el('label', { class: 'muted', style: { display: 'flex', gap: '8px', alignItems: 'center', marginTop: '8px' } }, [
+        el('input', {
+          type: 'checkbox',
+          checked: !!this._labels?.bakeToTerrain,
+          onchange: (e) => {
+            this._labels.bakeToTerrain = !!e.target.checked;
+            try { this._bakeRoadLabelsToTerrainTexture(); } catch { /* ignore */ }
+            try { this._renderEditorUi(); } catch { /* ignore */ }
+          },
+        }),
+        el('span', {}, ['Bake labels onto terrain (map-like)']),
+      ]);
+
       const streamToggle = el('label', { class: 'muted', style: { display: 'flex', gap: '8px', alignItems: 'center', marginTop: '10px' } }, [
         el('input', {
           type: 'checkbox',
@@ -510,6 +1390,108 @@ export class EditorApp {
         }),
         el('span', {}, ['Stream by camera (recommended for very large datasets)']),
       ]);
+
+      const fullWorldToggle = el('label', { class: 'muted', style: { display: 'flex', gap: '8px', alignItems: 'center', marginTop: '10px' } }, [
+        el('input', {
+          type: 'checkbox',
+          checked: !!this._datasetFullWorld?.enabled,
+          onchange: async (e) => {
+            this._datasetFullWorld.enabled = !!e.target.checked;
+            // Reload current dataset so tile streamers can switch between radius vs "load all chunks".
+            const cur = (this.map?.dataset?.enabled && this.map?.dataset?.datasetId) ? String(this.map.dataset.datasetId) : '';
+            try { await this._setDataset(cur); } catch { /* ignore */ }
+          },
+        }),
+        el('span', {}, ['Load full world (tiles: stream all chunks over time; can be heavy)']),
+      ]);
+
+      const extrudeToggle = el('label', { class: 'muted', style: { display: 'flex', gap: '8px', alignItems: 'center', marginTop: '10px' } }, [
+        el('input', {
+          type: 'checkbox',
+          checked: !!this._datasetBuildingsExtrude?.enabled,
+          onchange: async (e) => {
+            this._datasetBuildingsExtrude.enabled = !!e.target.checked;
+            // Reload current dataset so the chosen mode applies immediately.
+            const cur = (this.map?.dataset?.enabled && this.map?.dataset?.datasetId) ? String(this.map.dataset.datasetId) : '';
+            try { await this._setDataset(cur); } catch { /* ignore */ }
+          },
+        }),
+        el('span', {}, ['Extrude building footprints (GeoJSON only; slower, capped)']),
+      ]);
+
+      const extrudeCapRow = el('div', { class: 'muted', style: { marginTop: '6px' } }, [
+        el('div', { class: 'row' }, [
+          el('span', { style: { minWidth: '140px' } }, [`Extrude cap: ${Number(this._datasetBuildingsExtrude?.maxBuildings ?? 12000) || 12000}`]),
+          el('input', {
+            type: 'range',
+            min: '500',
+            max: '20000',
+            step: '500',
+            value: String(Number(this._datasetBuildingsExtrude?.maxBuildings ?? 12000) || 12000),
+            oninput: (e) => {
+              this._datasetBuildingsExtrude.maxBuildings = Math.max(0, Number(e.target.value) || 12000);
+              try { this._renderEditorUi(); } catch { /* ignore */ }
+            },
+            onchange: async () => {
+              const cur = (this.map?.dataset?.enabled && this.map?.dataset?.datasetId) ? String(this.map.dataset.datasetId) : '';
+              try { await this._setDataset(cur); } catch { /* ignore */ }
+            },
+          }),
+        ]),
+      ]);
+
+      const indoorsToggle = el('label', { class: 'muted', style: { display: 'flex', gap: '8px', alignItems: 'center', marginTop: '10px' } }, [
+        el('input', {
+          type: 'checkbox',
+          checked: !!this._indoors?.enabled,
+          onchange: async (e) => {
+            this._indoors.enabled = !!e.target.checked;
+            // Reload current dataset so the chosen mode applies immediately.
+            const cur = (this.map?.dataset?.enabled && this.map?.dataset?.datasetId) ? String(this.map.dataset.datasetId) : '';
+            try { await this._setDataset(cur); } catch { /* ignore */ }
+          },
+        }),
+        el('span', {}, ['Indoors (procedural; uses building footprints)']),
+      ]);
+
+      const indoorsDebugToggle = el('label', { class: 'muted', style: { display: 'flex', gap: '8px', alignItems: 'center', marginTop: '6px' } }, [
+        el('input', {
+          type: 'checkbox',
+          checked: !!this._indoors?.debug,
+          onchange: (e) => {
+            this._indoors.debug = !!e.target.checked;
+            this._indoorsLastDebugUpdateMs = 0;
+            try { this._renderEditorUi(); } catch { /* ignore */ }
+          },
+        }),
+        el('span', {}, ['Show indoor debug lines']),
+      ]);
+
+      const indoorsRadius = el('input', {
+        type: 'range',
+        min: '40',
+        max: '400',
+        step: '10',
+        value: String(Number(this._indoors?.radiusMeters ?? 140) || 140),
+        oninput: (e) => {
+          this._indoors.radiusMeters = Math.max(10, Number(e.target.value) || 140);
+          this._indoorsLastDebugUpdateMs = 0;
+          try { this._renderEditorUi(); } catch { /* ignore */ }
+        },
+      });
+
+      const indoorsMax = el('input', {
+        type: 'range',
+        min: '10',
+        max: '200',
+        step: '5',
+        value: String(Number(this._indoors?.maxBuildings ?? 60) || 60),
+        oninput: (e) => {
+          this._indoors.maxBuildings = Math.max(1, Number(e.target.value) || 60);
+          this._indoorsLastDebugUpdateMs = 0;
+          try { this._renderEditorUi(); } catch { /* ignore */ }
+        },
+      });
 
       const radiusRow = el('div', { class: 'muted', style: { marginTop: '10px' } }, [
         el('div', { style: { marginBottom: '6px' } }, [`Streaming radius (chunks of ~${this._datasetStreaming.chunkSizeMeters}m)`]),
@@ -551,17 +1533,55 @@ export class EditorApp {
         st.datasetId ? `Dataset: ${st.datasetId}` : '',
         st.message ? `Note: ${st.message}` : '',
         (Number.isFinite(st.roadsCount) && st.roadsCount > 0) ? `Road boxes: ${st.roadsCount}` : '',
-        (Number.isFinite(st.buildingsCount) && st.buildingsCount > 0) ? `Building boxes: ${st.buildingsCount}` : '',
+        (Number.isFinite(st.roadLabelsCount) && st.roadLabelsCount > 0) ? `Road labels: ${st.roadLabelsCount}` : '',
+        (Number.isFinite(st.railCount) && st.railCount > 0) ? `Rails: ${st.railCount}` : '',
+        (Number.isFinite(st.barrierCount) && st.barrierCount > 0) ? `Barriers: ${st.barrierCount}` : '',
+        (Number.isFinite(st.powerLineCount) && st.powerLineCount > 0) ? `Power lines: ${st.powerLineCount}` : '',
+        (Number.isFinite(st.treeCount) && st.treeCount > 0) ? `Trees: ${st.treeCount}` : '',
+        (Number.isFinite(st.buildingsCount) && st.buildingsCount > 0) ? `Buildings: ${st.buildingsCount} (${this._activeBuildingsMode || 'boxes'})` : '',
+        (Number.isFinite(st.propsCount) && st.propsCount > 0) ? `Props: ${st.propsCount}` : '',
+        (this._indoors?.enabled && this._indoors?.debug) ? `Indoors debug: radius ${Number(this._indoors.radiusMeters) || 140}m, max ${Number(this._indoors.maxBuildings) || 60}` : '',
         st.lastError ? `Error: ${st.lastError}` : '',
       ].filter(Boolean).join('\n');
       const statusBox = el('div', { class: 'muted', style: { marginTop: '10px', whiteSpace: 'pre-line' } }, [statusText || '']);
+
+      const nearest = this._inspect?.nearestBuilding;
+      const nearestProps = nearest?.props || null;
+      const hasFootprints = Array.isArray(this._activeDatasetBuildingFootprints) && this._activeDatasetBuildingFootprints.length > 0;
+      const usingFootprintsTiles = !!this._buildingFootprintsTilesStreamer;
+      const nearestMsg =
+        nearestProps
+          ? `Nearest building tags:\n${JSON.stringify(nearestProps, null, 2)}`
+          : (!hasFootprints
+            ? 'Nearest building tags: (not available — enable Building footprints by turning on Indoors or Extruded Buildings)'
+            : (usingFootprintsTiles
+              ? 'Nearest building tags: (not available — footprint tiles (BFP1) intentionally omit OSM tag dictionaries)'
+              : 'Nearest building tags: (not available — this footprint has no props)'
+            )
+          );
+      const nearestBox = el('div', { class: 'muted', style: { marginTop: '10px', whiteSpace: 'pre-line' } }, [
+        nearestMsg,
+      ]);
+
       body.appendChild(el('div', { class: 'card' }, [
         el('div', { class: 'mapName' }, ['Datasets']),
         el('div', { class: 'muted', style: { marginTop: '6px' } }, ['Overlay-only for now.']),
         datasetSel,
+        labelsToggle,
+        labelsBakeToggle,
         streamToggle,
+        fullWorldToggle,
+        extrudeToggle,
+        extrudeCapRow,
+        indoorsToggle,
+        indoorsDebugToggle,
+        el('div', { class: 'muted', style: { marginTop: '6px' } }, [`Indoors radius: ${Number(this._indoors?.radiusMeters ?? 140) || 140}m`]),
+        indoorsRadius,
+        el('div', { class: 'muted', style: { marginTop: '6px' } }, [`Indoors max buildings: ${Number(this._indoors?.maxBuildings ?? 60) || 60}`]),
+        indoorsMax,
         radiusRow,
         statusBox,
+        nearestBox,
       ]));
     } else {
       body.appendChild(el('div', { class: 'card' }, [
@@ -682,16 +1702,85 @@ export class EditorApp {
 
   async loadMap(map) {
     this.map = map;
+    this._didInitialDatasetFrame = false;
+    // Reset world-scale visual bounds and water masking state for the new map.
+    this._worldBoundsOverride = null;
+    this._hasOsmWater = false;
+    this._activeWaterPolygons = null;
+    this._activeWaterLevelY = 0.0;
+    try { this.terrain.clearWaterMask(); } catch { /* ignore */ }
+    // For brand-new Hampton Roads maps, start the *initial* camera view in Virginia Beach (not the dataset centroid).
+    // Key trick: seed a stable dataset origin upfront so loaders project into the same meter-frame we preview in.
+    try {
+      const tid = String(map?.templateId || '');
+      const dsId = (map?.dataset?.enabled && map?.dataset?.datasetId) ? String(map.dataset.datasetId) : '';
+      const isHr = tid === 'hampton_roads_osm' || tid === 'hampton_roads_osm_overture' || tid.includes('hampton_roads') || dsId.includes('hampton_roads');
+      const b = map?.bounds || null;
+      const isPlaceholderBounds = !!b
+        && Number(b.minX) === -500 && Number(b.maxX) === 500
+        && Number(b.minY) === -500 && Number(b.maxY) === 500;
+      if (isHr && dsId && isPlaceholderBounds) {
+        // Virginia Beach, VA (WGS84 lon/lat)
+        const vbLonLat = [-75.9780, 36.8529];
+        // Set origin if not already known.
+        if (!this._datasetOriginByDatasetId.get(dsId)) this._datasetOriginByDatasetId.set(dsId, vbLonLat);
+        // Preview bounds: a modest city-scale window around VB while the dataset streams in.
+        // Since origin==VB, the VB point maps to (0,0) in projected meters.
+        const r = 9000;
+        map.bounds.minX = -r;
+        map.bounds.maxX = r;
+        map.bounds.minY = -r;
+        map.bounds.maxY = r;
+      }
+    } catch { /* ignore */ }
+    // Make elevation settings accessible to map-space helpers (sampling uses map._elevation).
+    try { this.map._elevation = this._elevation; } catch { /* ignore */ }
     // Initialize renderers
     await this.terrain.init(map.grid.width, map.grid.height);
+    await this.water.init();
+    await this.osmWater.init();
+    await this.osmWaterShoreline.init();
+    await this.osmWaterways.init();
     await this.osmLines.init();
+    await this.osmLinesState.init();
     await this.osmRoads.init();
+    await this.osmRails.init();
+    await this.osmBarriers.init();
+    await this.osmPowerLines.init();
+    await this.osmTrees.init();
     await this.osmBuildings.init();
+    await this.osmBuildingsTiles.init();
+    await this.osmBuildingsTilesFar.init();
+    await this.osmBuildingsTilesSuperFar.init();
+    await this.osmProps.init();
+    await this.osmBuildingsExtruded.init();
+    await this.indoorDebugLines.init();
     await this.instances.init();
     await this.playerViz.init();
+    // Visual pipeline
+    try { await this.sky.init(); } catch { /* ignore */ }
+    try { await this.postfx.init(); } catch { /* ignore */ }
     this.terrain.setBounds(map.bounds);
+    try { this.terrain.setHeightScale(Number(this._elevation?.heightScale ?? 1.0)); } catch { /* ignore */ }
+    // Coastal preset: when using Virginia/Hampton Roads templates, default to a visible Atlantic "ocean" area.
+    try {
+      const tid = String(map?.templateId || '');
+      const hasWorldBbox = !!map?.worldBboxWgs84;
+      const isVaLike = hasWorldBbox && (tid.includes('hampton_roads') || tid.includes('virginia'));
+      if (isVaLike) {
+        this._water.enabled = true;
+        // Push ocean mostly to the east (Atlantic). Keep other directions small so we don't surround the whole state in water.
+        this._water.padEastMeters = Math.max(Number(this._water.padEastMeters) || 0, 90000); // 90km
+        this._water.padNorthMeters = Math.max(Number(this._water.padNorthMeters) || 0, 12000); // 12km
+        this._water.padSouthMeters = Math.max(Number(this._water.padSouthMeters) || 0, 12000); // 12km
+        this._water.padWestMeters = Math.max(Number(this._water.padWestMeters) || 0, 2000); // 2km
+        this._water.padFactor = Math.max(Number(this._water.padFactor) || 0.06, 0.08);
+      }
+    } catch { /* ignore */ }
+    this._applyWaterFromMapBounds();
     this.terrain.uploadHeightU16(map.grid.width, map.grid.height, map.data.heightsU16);
     this.terrain.uploadMaskRgba(map.grid.width, map.grid.height, map.data.paintMaskRgba);
+    this._applyTerrainWaterMask();
     this._rebuildInstanceBuffer();
 
     // Frame camera close to map
@@ -704,46 +1793,156 @@ export class EditorApp {
     if (map.dataset?.enabled && map.dataset?.datasetId) {
       await this._setDataset(map.dataset.datasetId);
     } else {
+      try { this.osmWater.clear(); } catch { /* ignore */ }
+      try { this.osmWaterShoreline.setLinesPositions(new Float32Array(0)); } catch { /* ignore */ }
+      try { this.osmWaterways.setInstances(new Float32Array(0), 0); } catch { /* ignore */ }
+      try { this.osmPowerLines.setLinesPositions(new Float32Array(0)); } catch { /* ignore */ }
+      this._hasOsmWater = false;
+      this._activeWaterPolygons = null;
+      this._activeWaterLevelY = 0.0;
+      try { this.terrain.clearWaterMask(); } catch { /* ignore */ }
       this.osmLines.setLinesPositions(new Float32Array(0));
+      try { this.osmLinesState.setLinesPositions(new Float32Array(0)); } catch { /* ignore */ }
       this.osmRoads.setInstances(new Float32Array(0), 0);
+      this.osmRails.setInstances(new Float32Array(0), 0);
+      this.osmBarriers.setInstances(new Float32Array(0), 0);
+      this.osmTrees.setInstances(new Float32Array(0), 0);
       this.osmBuildings.setInstances(new Float32Array(0), 0);
+      this.osmProps.setInstances(new Float32Array(0), 0);
+      try { this.osmBuildingsExtruded.clear(); } catch { /* ignore */ }
+      try { this.indoorDebugLines.setLinesPositions(new Float32Array(0)); } catch { /* ignore */ }
+      this._activeDatasetBuildingFootprints = [];
+      this._activeBuildingsMode = 'boxes';
     }
+    // City label depends on map + dataset selection; loadMap is where those are set.
+    try { await this._ensureDatasetManifestLoaded(); } catch { /* ignore */ }
+    try { this._updateCityLabel(); } catch { /* ignore */ }
   }
 
   async _setDataset(datasetId) {
     if (!this.map) return;
     if (!datasetId) {
       this.map.dataset = { enabled: false, datasetId: '', fitToBounds: true };
+      try { this.osmWater.clear(); } catch { /* ignore */ }
+      try { this.osmWaterShoreline.setLinesPositions(new Float32Array(0)); } catch { /* ignore */ }
+      try { this.osmWaterways.setInstances(new Float32Array(0), 0); } catch { /* ignore */ }
+      try { this.osmPowerLines.setLinesPositions(new Float32Array(0)); } catch { /* ignore */ }
+      this._hasOsmWater = false;
+      this._activeWaterPolygons = null;
+      this._activeWaterLevelY = 0.0;
+      try { this.terrain.clearWaterMask(); } catch { /* ignore */ }
       this.osmLines.setLinesPositions(new Float32Array(0));
+      try { this.osmLinesState.setLinesPositions(new Float32Array(0)); } catch { /* ignore */ }
       this.osmRoads.setInstances(new Float32Array(0), 0);
+      this.osmRails.setInstances(new Float32Array(0), 0);
+      this.osmBarriers.setInstances(new Float32Array(0), 0);
+      this.osmTrees.setInstances(new Float32Array(0), 0);
       this.osmBuildings.setInstances(new Float32Array(0), 0);
+      this.osmProps.setInstances(new Float32Array(0), 0);
+      try { this.osmBuildingsExtruded.clear(); } catch { /* ignore */ }
+      try { this.indoorDebugLines.setLinesPositions(new Float32Array(0)); } catch { /* ignore */ }
+      this._activeDatasetBuildingFootprints = [];
+      this._activeBuildingsMode = 'boxes';
       this._activeDatasetStreamState = null;
-      this._datasetLoadStatus = { phase: 'idle', datasetId: '', message: '', roadsCount: 0, buildingsCount: 0, lastError: '' };
+      this._activeRoadLabels = [];
+      this._datasetLoadStatus = { phase: 'idle', datasetId: '', message: '', roadsCount: 0, roadLabelsCount: 0, railCount: 0, barrierCount: 0, powerLineCount: 0, treeCount: 0, buildingsCount: 0, propsCount: 0, lastError: '' };
       this.requestAutosave();
+      try { this._updateCityLabel(); } catch { /* ignore */ }
       return;
     }
     this.map.dataset = { enabled: true, datasetId, fitToBounds: true };
     this.requestAutosave();
+    try { await this._ensureDatasetManifestLoaded(); } catch { /* ignore */ }
+    try { this._updateCityLabel(); } catch { /* ignore */ }
 
-    this._datasetLoadStatus = { phase: 'loading', datasetId, message: 'Loading…', roadsCount: 0, buildingsCount: 0, lastError: '' };
+    this._datasetLoadStatus = { phase: 'loading', datasetId, message: 'Loading…', roadsCount: 0, roadLabelsCount: 0, railCount: 0, barrierCount: 0, powerLineCount: 0, treeCount: 0, buildingsCount: 0, propsCount: 0, lastError: '' };
     try { this._renderEditorUi(); } catch { /* ignore */ }
 
     await this._ensureDatasetManifestLoaded();
-    const ids = resolveDatasetBundle(this._datasetManifest, datasetId);
+    let ids = resolveDatasetBundle(this._datasetManifest, datasetId);
+    // Auto-apply DEM (heightmap) when available.
+    // Rationale: users expect terrain to just work if the heightmap assets are present locally,
+    // even if they selected a non-DEM "scene" bundle.
+    try {
+      const wantAuto = this._elevation?.autoLoadDem !== false;
+      const hasHm = Array.isArray(ids) && ids.some((x) => {
+        const d = (Array.isArray(this._datasetManifest) ? this._datasetManifest.find((e) => String(e?.id || '') === String(x)) : null);
+        return String(d?.kind || '') === 'heightmap-u16';
+      });
+      if (wantAuto && !hasHm) {
+        // Today we only have one high-signal DEM: Hampton Roads.
+        // Extend this map as you add more DEM assets.
+        const dsKey = String(datasetId || '');
+        const demByRegion = {
+          hampton_roads: 'dem_va_hampton_roads_heightmap_u16',
+        };
+        const matchKey = Object.keys(demByRegion).find((k) => dsKey.includes(k)) || '';
+        const demId = matchKey ? demByRegion[matchKey] : '';
+        if (demId && Array.isArray(this._datasetManifest)) {
+          const demEntry = this._datasetManifest.find((d) => String(d?.id || '') === String(demId)) || null;
+          if (demEntry && String(demEntry.kind || '') === 'heightmap-u16') {
+            // Put heightmap first so terrain buffers exist before grounding overlays.
+            ids = [demId, ...ids];
+          }
+        }
+      }
+    } catch { /* ignore */ }
     const allVerts = [];
+    const stateVerts = [];
     let boundsMin = [Infinity, Infinity, Infinity];
     let boundsMax = [-Infinity, -Infinity, -Infinity];
     const roadInst = [];
+    /** @type {{ x: number, z: number, text: string, kind: string, priority: number }[]} */
+    const roadLabels = [];
+    const railInst = [];
+    const barrierInst = [];
+    const powerLineVerts = [];
+    const treeInst = [];
     const buildingInst = [];
+    const propsInst = [];
+    /** @type {{ ringXZ: number[][], centerXZ: [number, number], minY: number, maxY: number, color: number[] }[]} */
+    const buildingFootprints = [];
     const floatsPerRoad = 11;
+    const floatsPerRail = 11;
+    const floatsPerBarrier = 11;
+    const floatsPerTrees = 11;
     const floatsPerInst = 11; // InstancedBoxRenderer packing
+    const floatsPerProps = 11; // InstancedBoxRenderer packing
     let originLonLat = this._datasetOriginByDatasetId.get(datasetId) || null;
+    let wantsExtruded = !!this._datasetBuildingsExtrude?.enabled;
+    const wantsIndoors = !!this._indoors?.enabled;
+    let wantsFootprints = wantsExtruded || wantsIndoors;
 
     // Clear current overlay immediately so we don't show stale data while loading.
+    try { this.osmWater.clear(); } catch { /* ignore */ }
+    try { this.osmWaterShoreline.setLinesPositions(new Float32Array(0)); } catch { /* ignore */ }
+    try { this.osmWaterways.setInstances(new Float32Array(0), 0); } catch { /* ignore */ }
+    try { this.osmPowerLines.setLinesPositions(new Float32Array(0)); } catch { /* ignore */ }
     this.osmLines.setLinesPositions(new Float32Array(0));
     this.osmRoads.setInstances(new Float32Array(0), 0);
+    this.osmRails.setInstances(new Float32Array(0), 0);
+    this.osmBarriers.setInstances(new Float32Array(0), 0);
+    this.osmTrees.setInstances(new Float32Array(0), 0);
     this.osmBuildings.setInstances(new Float32Array(0), 0);
+    this.osmProps.setInstances(new Float32Array(0), 0);
+    try { this.osmBuildingsTiles.setChunks([]); } catch { /* ignore */ }
+    try { this.osmBuildingsTilesFar.setChunks([]); } catch { /* ignore */ }
+    try { this.osmBuildingsTilesSuperFar.setChunks([]); } catch { /* ignore */ }
+    try { this.osmBuildingsExtruded.clear(); } catch { /* ignore */ }
+    try { this.indoorDebugLines.setLinesPositions(new Float32Array(0)); } catch { /* ignore */ }
+    this._activeBuildingsMode = 'boxes';
+    this._activeDatasetBuildingFootprints = [];
+    this._activeRoadLabels = [];
     this._activeDatasetStreamState = null;
+    this._hasOsmWater = false;
+    try { if (this._buildingTilesStreamer) this._buildingTilesStreamer.dispose(); } catch { /* ignore */ }
+    this._buildingTilesStreamer = null;
+    try { if (this._buildingTilesStreamerFar) this._buildingTilesStreamerFar.dispose(); } catch { /* ignore */ }
+    this._buildingTilesStreamerFar = null;
+    try { if (this._buildingTilesStreamerSuperFar) this._buildingTilesStreamerSuperFar.dispose(); } catch { /* ignore */ }
+    this._buildingTilesStreamerSuperFar = null;
+    try { if (this._buildingFootprintsTilesStreamer) this._buildingFootprintsTilesStreamer.dispose(); } catch { /* ignore */ }
+    this._buildingFootprintsTilesStreamer = null;
 
     const originKey = (ol) => {
       const lon = Number(ol?.[0]);
@@ -752,29 +1951,102 @@ export class EditorApp {
       return `${lon.toFixed(6)},${lat.toFixed(6)}`;
     };
 
-    const kindPri = (k) => (k === 'heightmap-u16' ? -1 : (k === 'geojson-wgs84-lines' ? 0 : (k === 'geojson-wgs84-roads' ? 1 : (k === 'geojson-wgs84-buildings' ? 2 : 99))));
+    const kindPri = (k) => {
+      const s = String(k || '');
+      if (s === 'heightmap-u16') return -1;
+      if (s === 'geojson-wgs84-lines') return 0;
+      if (s === 'geojson-wgs84-powerlines') return 0.6;
+      if (s === 'geojson-wgs84-water') return 0.75;
+      if (s === 'geojson-wgs84-roads') return 1.0;
+      if (s === 'geojson-wgs84-rails') return 1.1;
+      if (s === 'geojson-wgs84-barriers') return 1.2;
+      if (s === 'geojson-wgs84-trees') return 1.3;
+      if (s === 'geojson-wgs84-props') return 1.5;
+      if (s === 'geojson-wgs84-buildings') return 2.0;
+      if (s === 'tiles-footprints-buildings') return 2.5;
+      if (s === 'instanced-tiles-buildings' || s === 'instanced-tiles-buildings-multilod') return 3.0;
+      return 99;
+    };
     const entries = [];
     for (const id of ids) {
       const entry = this._datasetManifest.find((d) => d.id === id);
       if (!entry) continue;
-      if (entry.kind !== 'geojson-wgs84-lines' && entry.kind !== 'geojson-wgs84-buildings' && entry.kind !== 'geojson-wgs84-roads' && entry.kind !== 'heightmap-u16') continue;
+      if (entry.kind !== 'geojson-wgs84-lines' && entry.kind !== 'geojson-wgs84-water' && entry.kind !== 'geojson-wgs84-roads' && entry.kind !== 'geojson-wgs84-rails' && entry.kind !== 'geojson-wgs84-barriers' && entry.kind !== 'geojson-wgs84-powerlines' && entry.kind !== 'geojson-wgs84-trees' && entry.kind !== 'geojson-wgs84-props' && entry.kind !== 'geojson-wgs84-buildings' && entry.kind !== 'tiles-footprints-buildings' && entry.kind !== 'heightmap-u16' && entry.kind !== 'instanced-tiles-buildings' && entry.kind !== 'instanced-tiles-buildings-multilod') continue;
       entries.push(entry);
     }
     entries.sort((a, b) => kindPri(a.kind) - kindPri(b.kind));
 
+    // If this dataset includes pre-tiled buildings, force a consistent originLonLat BEFORE loading roads/lines.
+    // Otherwise roads (GeoJSON) may choose a different origin than the tiler used, causing visible offsets.
+    const tilesEntry = entries.find((e) => e.kind === 'instanced-tiles-buildings' || e.kind === 'instanced-tiles-buildings-multilod');
+    const footprintsTilesEntry = entries.find((e) => e.kind === 'tiles-footprints-buildings');
+    const geoBuildingsEntry = entries.find((e) => e.kind === 'geojson-wgs84-buildings');
+
+    // Auto-extrude small/medium GeoJSON building datasets (realistic footprints) when no tiles are present.
+    // Keeps huge metros safe (they should use tile formats instead).
+    const isHugeMetroDataset = String(datasetId || '').includes('hampton_roads');
+    const geoMaxBuildings = geoBuildingsEntry ? Math.max(0, Number(geoBuildingsEntry.maxBuildings ?? 20000) || 20000) : 0;
+    const autoExtrude = !!geoBuildingsEntry && !tilesEntry && !footprintsTilesEntry && !isHugeMetroDataset && geoMaxBuildings <= 60000;
+    if (autoExtrude) wantsExtruded = true;
+    wantsFootprints = wantsExtruded || wantsIndoors;
+
+    if (tilesEntry) wantsExtruded = false; // tiles are instanced boxes today
+    // If we have pre-tiled footprints, we can extrude in a near-camera radius even for huge datasets.
+    if (footprintsTilesEntry) wantsExtruded = false;
+    if ((tilesEntry || footprintsTilesEntry) && !originLonLat) {
+      try {
+        const resp = await fetch(String((tilesEntry?.url || footprintsTilesEntry?.url || '')));
+        if (resp.ok) {
+          const idx = await resp.json().catch(() => null);
+          const ol = idx?.originLonLat;
+          const lon = Number(ol?.[0]);
+          const lat = Number(ol?.[1]);
+          if (Number.isFinite(lon) && Number.isFinite(lat)) {
+            originLonLat = [lon, lat];
+            this._datasetOriginByDatasetId.set(datasetId, originLonLat);
+          }
+        }
+      } catch { /* ignore */ }
+    }
+
     const applyOverlayPartial = ({ applyRoads = true, applyBuildings = true } = {}) => {
       this.osmLines.setLinesPositions(new Float32Array(allVerts));
+      try { this.osmLinesState.setLinesPositions(new Float32Array(stateVerts)); } catch { /* ignore */ }
       const roadsFull = applyRoads ? new Float32Array(roadInst) : new Float32Array(0);
+      const railsFull = new Float32Array(railInst);
+      const barriersFull = new Float32Array(barrierInst);
+      const powerLinesFull = new Float32Array(powerLineVerts);
+      const treesFull = new Float32Array(treeInst);
       const buildingsFull = applyBuildings ? new Float32Array(buildingInst) : new Float32Array(0);
+      const propsFull = new Float32Array(propsInst);
       const roadCountFull = Math.floor(roadsFull.length / floatsPerRoad);
+      const railCountFull = Math.floor(railsFull.length / floatsPerRail);
+      const barrierCountFull = Math.floor(barriersFull.length / floatsPerBarrier);
+      const powerLineCountFull = Math.floor(powerLinesFull.length / 6); // 2 verts per seg, 3 floats per vert
+      const treeCountFull = Math.floor(treesFull.length / floatsPerTrees);
       const buildingCountFull = Math.floor(buildingsFull.length / floatsPerInst);
+      const propsCountFull = Math.floor(propsFull.length / floatsPerProps);
       try {
         this._datasetLoadStatus.roadsCount = roadCountFull;
+        this._datasetLoadStatus.railCount = railCountFull;
+        this._datasetLoadStatus.barrierCount = barrierCountFull;
+        this._datasetLoadStatus.powerLineCount = powerLineCountFull;
+        this._datasetLoadStatus.treeCount = treeCountFull;
         this._datasetLoadStatus.buildingsCount = buildingCountFull;
+        this._datasetLoadStatus.propsCount = propsCountFull;
         this._datasetLoadStatus.message = applyBuildings ? 'Loaded roads+buildings (may stream by camera).' : 'Loaded roads; buildings still loading…';
         this._datasetLoadStatus.phase = 'loading';
         this._renderEditorUi();
       } catch { /* ignore */ }
+
+      // Details: always applied (cheap enough, and not streamed today).
+      try { this.osmRails.setInstances(railsFull, railCountFull); } catch { /* ignore */ }
+      try { this.osmBarriers.setInstances(barriersFull, barrierCountFull); } catch { /* ignore */ }
+      try { this.osmPowerLines.setLinesPositions(powerLinesFull); } catch { /* ignore */ }
+      try { this.osmTrees.setInstances(treesFull, treeCountFull); } catch { /* ignore */ }
+
+      // Props are always applied (they're cheap and don't participate in streaming today).
+      try { this.osmProps.setInstances(propsFull, propsCountFull); } catch { /* ignore */ }
 
       // Stream if very large so the renderer always shows something near the camera.
       const isHugeMetro = String(datasetId || '').includes('hampton_roads');
@@ -805,16 +2077,25 @@ export class EditorApp {
           const hm = await loadHeightmapU16(entry.url);
           if (!this.map) continue;
 
-          const w = hm.width;
-          const h = hm.height;
-          const needResize = this.map.grid?.width !== w || this.map.grid?.height !== h;
+          const fullW = hm.width;
+          const fullH = hm.height;
+          // TerrainRenderer is CPU-meshed; keep render grid modest even if the DEM is high-res.
+          const maxGrid = Math.max(64, Math.floor(Number(this._elevation?.maxTerrainGrid ?? 256) || 256));
+          const renderW = Math.min(fullW, maxGrid);
+          const renderH = Math.min(fullH, maxGrid);
+          const needResize = this.map.grid?.width !== renderW || this.map.grid?.height !== renderH;
 
           // Ensure map buffers match.
-          this.map.grid = { width: w, height: h };
-          this.map.data.heightsU16 = (hm.heightsU16 instanceof Uint16Array) ? hm.heightsU16 : new Uint16Array(w * h);
-          if (!this.map.data.paintMaskRgba || this.map.data.paintMaskRgba.length !== w * h * 4) {
-            const mask = new Uint8Array(w * h * 4);
-            for (let i = 0; i < w * h; i++) {
+          this.map.grid = { width: renderW, height: renderH };
+          // Keep full-res DEM for accurate sampling/grounding, but render a downsampled grid for terrain.
+          if (!this.map.heightmap) this.map.heightmap = {};
+          this.map.heightmap.fullGrid = { width: fullW, height: fullH };
+          this.map.heightmap.heightsU16Full = (hm.heightsU16 instanceof Uint16Array) ? hm.heightsU16 : new Uint16Array(fullW * fullH);
+          this.map.data.heightsU16 = downsampleU16Nearest(this.map.heightmap.heightsU16Full, fullW, fullH, renderW, renderH);
+
+          if (!this.map.data.paintMaskRgba || this.map.data.paintMaskRgba.length !== renderW * renderH * 4) {
+            const mask = new Uint8Array(renderW * renderH * 4);
+            for (let i = 0; i < renderW * renderH; i++) {
               const bi = i * 4;
               mask[bi + 0] = 255; // grass default
               mask[bi + 1] = 0;
@@ -832,32 +2113,38 @@ export class EditorApp {
           // Stash geographic bbox so we can later set XY bounds consistently once the dataset origin is known.
           // (The OSM overlay uses a projected-meters frame around an originLonLat; fitToBounds uses that too.)
           try {
-            const bb = hm?.meta?.bbox;
+            const bb = hm?.bbox || hm?.meta?.bbox;
             if (bb && typeof bb === 'object') {
-              this.map.heightmap = {
-                bbox: {
-                  minLon: Number(bb.minLon),
-                  minLat: Number(bb.minLat),
-                  maxLon: Number(bb.maxLon),
-                  maxLat: Number(bb.maxLat),
-                },
+              if (!this.map.heightmap) this.map.heightmap = {};
+              this.map.heightmap.bbox = {
+                minLon: Number(bb.minLon),
+                minLat: Number(bb.minLat),
+                maxLon: Number(bb.maxLon),
+                maxLat: Number(bb.maxLat),
               };
+              // If we already know the dataset origin, compute DEM bbox meter bounds right away.
+              if (originLonLat) {
+                try { computeHeightmapMeterBoundsFromBbox(this.map, originLonLat); } catch { /* ignore */ }
+              }
             }
           } catch { /* ignore */ }
 
           // Re-init terrain buffers if resolution changed (more detail).
           if (needResize) {
             try { this.terrain.dispose(); } catch { /* ignore */ }
-            await this.terrain.init(w, h);
+            await this.terrain.init(renderW, renderH);
           }
 
           this.terrain.setBounds(b);
-          this.terrain.uploadHeightU16(w, h, this.map.data.heightsU16);
-          this.terrain.uploadMaskRgba(w, h, this.map.data.paintMaskRgba);
+          try { this.terrain.setHeightScale(Number(this._elevation?.heightScale ?? 1.0)); } catch { /* ignore */ }
+          try { this._applyWaterFromMapBounds(); } catch { /* ignore */ }
+          this.terrain.uploadHeightU16(renderW, renderH, this.map.data.heightsU16);
+          this.terrain.uploadMaskRgba(renderW, renderH, this.map.data.paintMaskRgba);
+          this._applyTerrainWaterMask();
           this.requestAutosave();
 
           try {
-            this._datasetLoadStatus.message = `Loaded heightmap (${w}×${h})`;
+            this._datasetLoadStatus.message = `Loaded heightmap (${fullW}×${fullH} → render ${renderW}×${renderH})`;
             this._renderEditorUi();
           } catch { /* ignore */ }
         } catch (e) {
@@ -885,14 +2172,63 @@ export class EditorApp {
           cached = { positions, bounds };
           this._datasetCache.set(k, cached);
         }
-        if (!originLonLat && cached.bounds?.originLonLat) {
+        // Some "decorative" line layers (e.g. a state outline) should not define the dataset origin,
+        // otherwise subsequent city-scale datasets may get projected around a far-away center and drift.
+        const allowLineLayerToSetOrigin = entry.setOrigin !== false;
+        if (allowLineLayerToSetOrigin && !originLonLat && cached.bounds?.originLonLat) {
           originLonLat = cached.bounds.originLonLat;
           this._datasetOriginByDatasetId.set(datasetId, originLonLat);
         }
         const pos = cached.positions;
-        for (let i = 0; i < pos.length; i++) allVerts.push(pos[i]);
+        const isStateLayer = String(entry.lineLayer || '') === 'state';
+        const dst = isStateLayer ? stateVerts : allVerts;
+        for (let i = 0; i < pos.length; i++) dst.push(pos[i]);
 
         // Update bounds (XZ plane)
+        // Note: state outline should not expand dataset bounds (keeps framing/loading based on Hampton Roads).
+        if (cached.bounds && !isStateLayer) {
+          boundsMin[0] = Math.min(boundsMin[0], cached.bounds.min[0]);
+          boundsMin[2] = Math.min(boundsMin[2], cached.bounds.min[2]);
+          boundsMax[0] = Math.max(boundsMax[0], cached.bounds.max[0]);
+          boundsMax[2] = Math.max(boundsMax[2], cached.bounds.max[2]);
+        }
+      } else if (entry.kind === 'geojson-wgs84-water') {
+        const maxPolygons = Math.max(0, Number(entry.maxPolygons ?? 20000) || 20000);
+        const maxSegments = Math.max(0, Number(entry.maxSegments ?? 250000) || 250000);
+        const waterLevelY = Number(entry.waterLevelY ?? this._water?.levelY ?? 0.0) || 0.0;
+        const k = `${id}@${originKey(originLonLat)}@wp${maxPolygons}@ms${maxSegments}@y${waterLevelY.toFixed(2)}`;
+        let cached = this._datasetWaterCache.get(k);
+        if (!cached) {
+          const res = await loadWgs84WaterGeoJson(entry.url, {
+            originLonLat,
+            waterLevelY,
+            maxPolygons,
+            maxSegments,
+          });
+          cached = {
+            waterMesh: res.waterMesh,
+            shoreline: res.shoreline,
+            waterways: res.waterways,
+            waterPolygons: res.waterPolygons || null,
+            bounds: res.bounds,
+            polygonCount: res.polygonCount,
+            segmentCount: res.segmentCount,
+          };
+          this._datasetWaterCache.set(k, cached);
+        }
+        if (!originLonLat && cached.bounds?.originLonLat) {
+          originLonLat = cached.bounds.originLonLat;
+          this._datasetOriginByDatasetId.set(datasetId, originLonLat);
+        }
+        try { this.osmWater.setMesh(cached.waterMesh); } catch { /* ignore */ }
+        try { this.osmWaterShoreline.setLinesPositions(cached.shoreline); } catch { /* ignore */ }
+        try { this.osmWaterways.setInstances(cached.waterways, Math.floor((cached.waterways?.length || 0) / 11)); } catch { /* ignore */ }
+        // Mark that we have real water geometry; the simple ocean plane becomes redundant/confusing.
+        this._hasOsmWater = true;
+        this._activeWaterPolygons = Array.isArray(cached.waterPolygons) ? cached.waterPolygons : null;
+        this._activeWaterLevelY = waterLevelY;
+        this._applyTerrainWaterMask();
+
         if (cached.bounds) {
           boundsMin[0] = Math.min(boundsMin[0], cached.bounds.min[0]);
           boundsMin[2] = Math.min(boundsMin[2], cached.bounds.min[2]);
@@ -942,6 +2278,199 @@ export class EditorApp {
         const inst = cached.instances;
         for (let i = 0; i < inst.length; i++) roadInst.push(inst[i]);
 
+        // Road-name labels (2D overlay). This is optional and capped at draw-time.
+        try {
+          const maxLabels = 12000;
+          const minPolylineMeters = Number(this._labels?.minPolylineMeters ?? 40) || 40;
+          const minSegmentMeters = Number(this._labels?.minSegmentMeters ?? 3) || 3;
+          const preferRef = !!this._labels?.preferRef;
+          const kLab = `${id}@${originKey(originLonLat)}@labels@max${maxLabels}@minP${minPolylineMeters}@minS${minSegmentMeters}@ref${preferRef ? 1 : 0}`;
+          let cachedLab = this._datasetRoadLabelsCache.get(kLab);
+          if (!cachedLab) {
+            const res = await loadWgs84RoadLabelsGeoJson(entry.url, {
+              originLonLat,
+              maxLabels,
+              minPolylineMeters,
+              minSegmentMeters,
+              preferRef,
+            });
+            cachedLab = { labels: res.labels, bounds: res.bounds, labelCount: res.labelCount };
+            this._datasetRoadLabelsCache.set(kLab, cachedLab);
+          }
+          if (!originLonLat && cachedLab.bounds?.originLonLat) {
+            originLonLat = cachedLab.bounds.originLonLat;
+            this._datasetOriginByDatasetId.set(datasetId, originLonLat);
+          }
+          if (Array.isArray(cachedLab.labels) && cachedLab.labels.length) {
+            for (let i = 0; i < cachedLab.labels.length; i++) roadLabels.push(cachedLab.labels[i]);
+            // Keep pre-sorted so render-time can be simple.
+            roadLabels.sort((a, b) => (Number(b?.priority) || 0) - (Number(a?.priority) || 0));
+            this._activeRoadLabels = roadLabels;
+            try { this._bakeRoadLabelsToTerrainTexture(); } catch { /* ignore */ }
+            try {
+              this._datasetLoadStatus.roadLabelsCount = roadLabels.length;
+              this._renderEditorUi();
+            } catch { /* ignore */ }
+          }
+        } catch { /* ignore labels */ }
+
+        if (cached.bounds) {
+          boundsMin[0] = Math.min(boundsMin[0], cached.bounds.min[0]);
+          boundsMin[2] = Math.min(boundsMin[2], cached.bounds.min[2]);
+          boundsMax[0] = Math.max(boundsMax[0], cached.bounds.max[0]);
+          boundsMax[2] = Math.max(boundsMax[2], cached.bounds.max[2]);
+        }
+      } else if (entry.kind === 'geojson-wgs84-rails') {
+        const maxSegments = Math.max(0, Number(entry.maxSegments ?? 300000) || 300000);
+        const thicknessMeters = Number(entry.thicknessMeters ?? 0.10) || 0.10;
+        const minSegmentMeters = Number(entry.minSegmentMeters ?? 2.0) || 2.0;
+        const k = `${id}@${originKey(originLonLat)}@ms${maxSegments}@th${thicknessMeters}@min${minSegmentMeters}`;
+        let cached = this._datasetRailsCache.get(k);
+        if (!cached) {
+          try {
+            const { instances, bounds, segmentCount } = await loadWgs84RailsGeoJson(entry.url, { originLonLat, maxSegments, thicknessMeters, minSegmentMeters });
+            cached = { instances, bounds, segmentCount };
+            this._datasetRailsCache.set(k, cached);
+          } catch (e) {
+            if (!entry.optional) throw e;
+            try {
+              this._datasetLoadStatus.message = `Rails missing (optional): ${String(e?.message || e)}`;
+              this._renderEditorUi();
+            } catch { /* ignore */ }
+            continue;
+          }
+        }
+        if (!originLonLat && cached.bounds?.originLonLat) {
+          originLonLat = cached.bounds.originLonLat;
+          this._datasetOriginByDatasetId.set(datasetId, originLonLat);
+        }
+        const inst = cached.instances;
+        for (let i = 0; i < inst.length; i++) railInst.push(inst[i]);
+        if (cached.bounds) {
+          boundsMin[0] = Math.min(boundsMin[0], cached.bounds.min[0]);
+          boundsMin[2] = Math.min(boundsMin[2], cached.bounds.min[2]);
+          boundsMax[0] = Math.max(boundsMax[0], cached.bounds.max[0]);
+          boundsMax[2] = Math.max(boundsMax[2], cached.bounds.max[2]);
+        }
+      } else if (entry.kind === 'geojson-wgs84-barriers') {
+        const maxSegments = Math.max(0, Number(entry.maxSegments ?? 250000) || 250000);
+        const thicknessMeters = Number(entry.thicknessMeters ?? 0.10) || 0.10;
+        const minSegmentMeters = Number(entry.minSegmentMeters ?? 2.0) || 2.0;
+        const k = `${id}@${originKey(originLonLat)}@ms${maxSegments}@th${thicknessMeters}@min${minSegmentMeters}`;
+        let cached = this._datasetBarriersCache.get(k);
+        if (!cached) {
+          try {
+            const { instances, bounds, segmentCount } = await loadWgs84BarriersGeoJson(entry.url, { originLonLat, maxSegments, thicknessMeters, minSegmentMeters });
+            cached = { instances, bounds, segmentCount };
+            this._datasetBarriersCache.set(k, cached);
+          } catch (e) {
+            if (!entry.optional) throw e;
+            try {
+              this._datasetLoadStatus.message = `Barriers missing (optional): ${String(e?.message || e)}`;
+              this._renderEditorUi();
+            } catch { /* ignore */ }
+            continue;
+          }
+        }
+        if (!originLonLat && cached.bounds?.originLonLat) {
+          originLonLat = cached.bounds.originLonLat;
+          this._datasetOriginByDatasetId.set(datasetId, originLonLat);
+        }
+        const inst = cached.instances;
+        for (let i = 0; i < inst.length; i++) barrierInst.push(inst[i]);
+        if (cached.bounds) {
+          boundsMin[0] = Math.min(boundsMin[0], cached.bounds.min[0]);
+          boundsMin[2] = Math.min(boundsMin[2], cached.bounds.min[2]);
+          boundsMax[0] = Math.max(boundsMax[0], cached.bounds.max[0]);
+          boundsMax[2] = Math.max(boundsMax[2], cached.bounds.max[2]);
+        }
+      } else if (entry.kind === 'geojson-wgs84-powerlines') {
+        const maxSegments = Math.max(0, Number(entry.maxSegments ?? 300000) || 300000);
+        const lineHeightY = Number(entry.lineHeightY ?? 10.0) || 10.0;
+        const k = `${id}@${originKey(originLonLat)}@ms${maxSegments}@y${lineHeightY.toFixed(2)}`;
+        let cached = this._datasetPowerLinesCache.get(k);
+        if (!cached) {
+          try {
+            const { positions, bounds, segmentCount } = await loadWgs84PowerLinesGeoJson(entry.url, { originLonLat, maxSegments, lineHeightY });
+            cached = { positions, bounds, segmentCount };
+            this._datasetPowerLinesCache.set(k, cached);
+          } catch (e) {
+            if (!entry.optional) throw e;
+            try {
+              this._datasetLoadStatus.message = `Power lines missing (optional): ${String(e?.message || e)}`;
+              this._renderEditorUi();
+            } catch { /* ignore */ }
+            continue;
+          }
+        }
+        if (!originLonLat && cached.bounds?.originLonLat) {
+          originLonLat = cached.bounds.originLonLat;
+          this._datasetOriginByDatasetId.set(datasetId, originLonLat);
+        }
+        const pos = cached.positions;
+        for (let i = 0; i < pos.length; i++) powerLineVerts.push(pos[i]);
+        if (cached.bounds) {
+          boundsMin[0] = Math.min(boundsMin[0], cached.bounds.min[0]);
+          boundsMin[2] = Math.min(boundsMin[2], cached.bounds.min[2]);
+          boundsMax[0] = Math.max(boundsMax[0], cached.bounds.max[0]);
+          boundsMax[2] = Math.max(boundsMax[2], cached.bounds.max[2]);
+        }
+      } else if (entry.kind === 'geojson-wgs84-trees') {
+        const maxTrees = Math.max(0, Number(entry.maxTrees ?? 40000) || 40000);
+        const sampleTreeRows = entry.sampleTreeRows == null ? true : !!entry.sampleTreeRows;
+        const treeRowSpacingMeters = Number(entry.treeRowSpacingMeters ?? 12) || 12;
+        const k = `${id}@${originKey(originLonLat)}@mt${maxTrees}@sr${sampleTreeRows ? 1 : 0}@sp${treeRowSpacingMeters}`;
+        let cached = this._datasetTreesCache.get(k);
+        if (!cached) {
+          try {
+            const { instances, bounds, treeCount } = await loadWgs84TreesGeoJson(entry.url, { originLonLat, maxTrees, sampleTreeRows, treeRowSpacingMeters });
+            cached = { instances, bounds, treeCount };
+            this._datasetTreesCache.set(k, cached);
+          } catch (e) {
+            if (!entry.optional) throw e;
+            try {
+              this._datasetLoadStatus.message = `Trees missing (optional): ${String(e?.message || e)}`;
+              this._renderEditorUi();
+            } catch { /* ignore */ }
+            continue;
+          }
+        }
+        if (!originLonLat && cached.bounds?.originLonLat) {
+          originLonLat = cached.bounds.originLonLat;
+          this._datasetOriginByDatasetId.set(datasetId, originLonLat);
+        }
+        const inst = cached.instances;
+        for (let i = 0; i < inst.length; i++) treeInst.push(inst[i]);
+        if (cached.bounds) {
+          boundsMin[0] = Math.min(boundsMin[0], cached.bounds.min[0]);
+          boundsMin[2] = Math.min(boundsMin[2], cached.bounds.min[2]);
+          boundsMax[0] = Math.max(boundsMax[0], cached.bounds.max[0]);
+          boundsMax[2] = Math.max(boundsMax[2], cached.bounds.max[2]);
+        }
+      } else if (entry.kind === 'geojson-wgs84-props') {
+        const maxProps = Math.max(0, Number(entry.maxProps ?? 20000) || 20000);
+        const k = `${id}@${originKey(originLonLat)}@mp${maxProps}`;
+        let cached = this._datasetPropsCache.get(k);
+        if (!cached) {
+          try {
+            const { instances, bounds, propCount } = await loadWgs84PropsGeoJson(entry.url, { originLonLat, maxProps });
+            cached = { instances, bounds, propCount };
+            this._datasetPropsCache.set(k, cached);
+          } catch (e) {
+            if (!entry.optional) throw e;
+            try {
+              this._datasetLoadStatus.message = `Props missing (optional): ${String(e?.message || e)}`;
+              this._renderEditorUi();
+            } catch { /* ignore */ }
+            continue;
+          }
+        }
+        if (!originLonLat && cached.bounds?.originLonLat) {
+          originLonLat = cached.bounds.originLonLat;
+          this._datasetOriginByDatasetId.set(datasetId, originLonLat);
+        }
+        const inst = cached.instances;
+        for (let i = 0; i < inst.length; i++) propsInst.push(inst[i]);
         if (cached.bounds) {
           boundsMin[0] = Math.min(boundsMin[0], cached.bounds.min[0]);
           boundsMin[2] = Math.min(boundsMin[2], cached.bounds.min[2]);
@@ -950,25 +2479,238 @@ export class EditorApp {
         }
       } else if (entry.kind === 'geojson-wgs84-buildings') {
         const maxBuildings = Math.max(0, Number(entry.maxBuildings ?? 20000) || 20000);
-        const k = `${id}@${originKey(originLonLat)}@mb${maxBuildings}`;
-        let cached = this._datasetBuildingsCache.get(k);
-        if (!cached) {
-          const { instances, bounds, buildingCount } = await loadWgs84BuildingsGeoJson(entry.url, { maxBuildings, originLonLat });
-          cached = { instances, bounds, buildingCount };
-          this._datasetBuildingsCache.set(k, cached);
+        const extrudeCap = Math.max(0, Number(this._datasetBuildingsExtrude?.maxBuildings ?? 12000) || 12000);
+        const isHugeMetro = String(datasetId || '').includes('hampton_roads');
+        const indoorCap = Math.max(0, Number(this._indoors?.maxBuildings ?? 60) || 60);
+        const wantsThis = wantsFootprints && !isHugeMetro && (extrudeCap > 0 || indoorCap > 0);
+        if (wantsThis) {
+          const useMax = Math.min(maxBuildings, Math.max(extrudeCap, indoorCap));
+          const kfp = `${id}@${originKey(originLonLat)}@fp@mb${useMax}`;
+          let cachedFp = this._datasetBuildingsCache.get(kfp);
+          if (!cachedFp) {
+            const { buildings, bounds, buildingCount } = await loadWgs84BuildingFootprintsGeoJson(entry.url, { maxBuildings: useMax, originLonLat });
+            cachedFp = { buildings, bounds, buildingCount };
+            this._datasetBuildingsCache.set(kfp, cachedFp);
+          }
+          if (!originLonLat && cachedFp.bounds?.originLonLat) {
+            originLonLat = cachedFp.bounds.originLonLat;
+            this._datasetOriginByDatasetId.set(datasetId, originLonLat);
+          }
+          const bldgs = cachedFp.buildings || [];
+          for (let i = 0; i < bldgs.length; i++) buildingFootprints.push(bldgs[i]);
+          if (cachedFp.bounds) {
+            boundsMin[0] = Math.min(boundsMin[0], cachedFp.bounds.min[0]);
+            boundsMin[2] = Math.min(boundsMin[2], cachedFp.bounds.min[2]);
+            boundsMax[0] = Math.max(boundsMax[0], cachedFp.bounds.max[0]);
+            boundsMax[2] = Math.max(boundsMax[2], cachedFp.bounds.max[2]);
+          }
+        } else {
+          const k = `${id}@${originKey(originLonLat)}@mb${maxBuildings}`;
+          let cached = this._datasetBuildingsCache.get(k);
+          if (!cached) {
+            const { instances, bounds, buildingCount } = await loadWgs84BuildingsGeoJson(entry.url, { maxBuildings, originLonLat });
+            cached = { instances, bounds, buildingCount };
+            this._datasetBuildingsCache.set(k, cached);
+          }
+          if (!originLonLat && cached.bounds?.originLonLat) {
+            originLonLat = cached.bounds.originLonLat;
+            this._datasetOriginByDatasetId.set(datasetId, originLonLat);
+          }
+          const inst = cached.instances;
+          for (let i = 0; i < inst.length; i++) buildingInst.push(inst[i]);
+          if (cached.bounds) {
+            boundsMin[0] = Math.min(boundsMin[0], cached.bounds.min[0]);
+            boundsMin[2] = Math.min(boundsMin[2], cached.bounds.min[2]);
+            boundsMax[0] = Math.max(boundsMax[0], cached.bounds.max[0]);
+            boundsMax[2] = Math.max(boundsMax[2], cached.bounds.max[2]);
+          }
         }
-        if (!originLonLat && cached.bounds?.originLonLat) {
-          originLonLat = cached.bounds.originLonLat;
-          this._datasetOriginByDatasetId.set(datasetId, originLonLat);
-        }
-        const inst = cached.instances;
-        for (let i = 0; i < inst.length; i++) buildingInst.push(inst[i]);
+      } else if (entry.kind === 'instanced-tiles-buildings') {
+        // Buildings streamed directly from precomputed instanced-box tiles.
+        const fullWorld = !!this._datasetFullWorld?.enabled;
+        const st = new InstancedTilesStreamer();
+        st.radiusChunks = Math.max(1, Number(this._datasetStreaming?.radiusChunksBuildings ?? 8) || 8);
+        // For the Hampton Roads metro tiles, we want to eventually load the whole region.
+        // (2660 chunks in current index.) This will steadily stream tiles in the background.
+        const isHamptonRoadsTiles = String(entry.id || '').includes('hampton_roads') || String(entry.url || '').includes('hampton_roads');
+        st.loadAllChunks = !!(fullWorld || isHamptonRoadsTiles);
+        st.maxNewLoadsPerUpdate = fullWorld ? 60 : (isHamptonRoadsTiles ? 24 : 10);
+        st.updateEveryMs = Math.max(60, fullWorld ? 60 : (Number(this._datasetStreaming?.updateEveryMs ?? 200) || 200));
 
-        if (cached.bounds) {
-          boundsMin[0] = Math.min(boundsMin[0], cached.bounds.min[0]);
-          boundsMin[2] = Math.min(boundsMin[2], cached.bounds.min[2]);
-          boundsMax[0] = Math.max(boundsMax[0], cached.bounds.max[0]);
-          boundsMax[2] = Math.max(boundsMax[2], cached.bounds.max[2]);
+        // Prefer packed per-chunk rendering when tiles are BUI2 (no giant merges / no float32 decode).
+        st.onWantedChunks = (chunks, totalCount) => {
+          try {
+            const packed = (Array.isArray(chunks) ? chunks : []).filter((c) => c && c.magic === 'BUI2');
+            if (packed.length > 0) {
+              this.osmBuildingsTiles.setChunks(packed);
+              try { this.osmBuildings.setInstances(new Float32Array(0), 0); } catch { /* ignore */ }
+              try { this.osmBuildingsExtruded.clear(); } catch { /* ignore */ }
+              this._activeBuildingsMode = 'tiles';
+              this._datasetLoadStatus.buildingsCount = Number(totalCount) || 0;
+              this._datasetLoadStatus.phase = 'loaded';
+              this._datasetLoadStatus.message = 'Loaded (buildings BUI2 tiles stream by camera; packed GPU path).';
+              return;
+            }
+            // If not BUI2, fall through to merged float32 path.
+          } catch { /* ignore */ }
+        };
+        st.onMergedInstances = (buf, count) => {
+          try {
+            this.osmBuildings.setInstances(buf, count);
+            try { this.osmBuildingsTiles.setChunks([]); } catch { /* ignore */ }
+            try { this.osmBuildingsExtruded.clear(); } catch { /* ignore */ }
+            this._activeBuildingsMode = 'boxes';
+            this._datasetLoadStatus.buildingsCount = count;
+            this._datasetLoadStatus.phase = 'loaded';
+            this._datasetLoadStatus.message = 'Loaded (roads+overview full; buildings tile-streamed by camera).';
+          } catch { /* ignore */ }
+        };
+        await st.init(entry.url);
+        this._buildingTilesStreamer = st;
+        try { st.update(this.camera, { force: true }); } catch { /* ignore */ }
+      } else if (entry.kind === 'instanced-tiles-buildings-multilod') {
+        // Multi-LOD building tiles:
+        // - LOD0: far "blocks" (very low instance count)
+        // - LOD1: near buildings (full detail, BUI2)
+        //
+        // This avoids the "merge giant buffers" path by rendering per-chunk packed BUI2.
+        const baseUrl = String(entry.url || '');
+        const resp = await fetch(baseUrl);
+        const multi = resp.ok ? await resp.json().catch(() => null) : null;
+        if (!multi || multi.schema !== 'webglgta-buildings-multilod-v1') throw new Error('Bad multilod index schema');
+
+        const baseDir = baseUrl.replace(/\/[^\/?#]+(\?|#|$).*/g, '');
+        const resolveUrl = (u) => {
+          const s = String(u || '').trim();
+          if (!s) return '';
+          if (s.startsWith('http://') || s.startsWith('https://') || s.startsWith('/')) return s;
+          return baseDir ? `${baseDir}/${s}` : s;
+        };
+
+        const lod0Url = resolveUrl(multi?.lod0?.indexUrl);
+        const lod1Url = resolveUrl(multi?.lod1?.indexUrl);
+        const lod2Url = resolveUrl(multi?.lod2?.indexUrl);
+        if (!lod0Url || !lod1Url) throw new Error('multilod index missing lod0/lod1 indexUrl');
+
+        const isHamptonRoadsTiles = String(entry.id || '').includes('hampton_roads') || String(entry.url || '').includes('hampton_roads');
+        const fullWorld = !!this._datasetFullWorld?.enabled;
+
+        // Near buildings (LOD1)
+        const stNear = new InstancedTilesStreamer();
+        stNear.radiusChunks = Math.max(1, Number(multi?.recommended?.lod1RadiusChunks ?? this._datasetStreaming?.radiusChunksBuildings ?? 6) || 6);
+        stNear.maxNewLoadsPerUpdate = 12;
+        stNear.updateEveryMs = Math.max(60, Number(this._datasetStreaming?.updateEveryMs ?? 200) || 200);
+
+        // Far blocks (LOD0)
+        const stFar = new InstancedTilesStreamer();
+        stFar.radiusChunks = Math.max(stNear.radiusChunks + 2, Number(multi?.recommended?.lod0RadiusChunks ?? 20) || 20);
+        // Hampton Roads: far LOD is cheap; stream *all* chunks to keep the whole metro visible.
+        stFar.loadAllChunks = !!(fullWorld || isHamptonRoadsTiles);
+        stFar.maxNewLoadsPerUpdate = fullWorld ? 90 : (isHamptonRoadsTiles ? 60 : 20);
+        stFar.updateEveryMs = Math.max(60, fullWorld ? 60 : (Number(this._datasetStreaming?.updateEveryMs ?? 200) || 200));
+        stFar.evictUnwanted = !stFar.loadAllChunks; // bounded by radius unless we intentionally load everything
+
+        // Super-far mass (LOD2) if present
+        const hasLod2 = !!lod2Url;
+        const stSuper = hasLod2 ? new InstancedTilesStreamer() : null;
+        if (stSuper) {
+          stSuper.radiusChunks = Math.max(stFar.radiusChunks + 6, Number(multi?.recommended?.lod2RadiusChunks ?? 60) || 60);
+          // LOD2 is very cheap; it is safe to load the whole world over time when enabled.
+          stSuper.loadAllChunks = !!(fullWorld || isHamptonRoadsTiles);
+          stSuper.maxNewLoadsPerUpdate = fullWorld ? 140 : (isHamptonRoadsTiles ? 90 : 30);
+          stSuper.updateEveryMs = Math.max(60, fullWorld ? 80 : (Number(this._datasetStreaming?.updateEveryMs ?? 200) || 200));
+          stSuper.evictUnwanted = !stSuper.loadAllChunks;
+        }
+
+        // State to coordinate far/near cutover
+        this._buildingsMultiLod = {
+          nearCount: 0,
+          farCount: 0,
+          superCount: 0,
+        };
+
+        stNear.onWantedChunks = (chunks, totalCount) => {
+          try {
+            const packed = (Array.isArray(chunks) ? chunks : []).filter((c) => c && c.magic === 'BUI2');
+            this.osmBuildingsTiles.setChunks(packed);
+            this._buildingsMultiLod.nearCount = Number(totalCount) || 0;
+            // Ensure float-instanced path is cleared.
+            try { this.osmBuildings.setInstances(new Float32Array(0), 0); } catch { /* ignore */ }
+            try { this.osmBuildingsExtruded.clear(); } catch { /* ignore */ }
+            this._activeBuildingsMode = 'tiles_lod';
+            this._datasetLoadStatus.phase = 'loaded';
+            this._datasetLoadStatus.buildingsCount = this._buildingsMultiLod.nearCount;
+            this._datasetLoadStatus.message = 'Loaded (multi-LOD tiles: near buildings + far blocks).';
+          } catch { /* ignore */ }
+        };
+
+        stFar.onWantedChunks = (chunks, totalCount) => {
+          try {
+            const packed = (Array.isArray(chunks) ? chunks : []).filter((c) => c && c.magic === 'BUI2');
+            // No hard cutoff; we crossfade in the renderer.
+            // Still update chunk set so far LOD can cover entire metro (Hampton Roads: loadAllChunks).
+            this.osmBuildingsTilesFar.setChunks(packed);
+            this._buildingsMultiLod.farCount = Number(totalCount) || 0;
+          } catch { /* ignore */ }
+        };
+
+        if (stSuper) {
+          stSuper.onWantedChunks = (chunks, totalCount) => {
+            try {
+              const packed = (Array.isArray(chunks) ? chunks : []).filter((c) => c && c.magic === 'BUI2');
+              this.osmBuildingsTilesSuperFar.setChunks(packed);
+              this._buildingsMultiLod.superCount = Number(totalCount) || 0;
+            } catch { /* ignore */ }
+          };
+        }
+
+        await stNear.init(lod1Url);
+        await stFar.init(lod0Url);
+        if (stSuper) await stSuper.init(lod2Url);
+
+        this._buildingTilesStreamer = stNear;
+        this._buildingTilesStreamerFar = stFar;
+        this._buildingTilesStreamerSuperFar = stSuper;
+        try { stFar.update(this.camera, { force: true }); } catch { /* ignore */ }
+        try { stNear.update(this.camera, { force: true }); } catch { /* ignore */ }
+        try { if (stSuper) stSuper.update(this.camera, { force: true }); } catch { /* ignore */ }
+      } else if (entry.kind === 'tiles-footprints-buildings') {
+        // Near-camera streamed footprint tiles, intended for detailed buildings without loading giant GeoJSONs.
+        const st = new BuildingFootprintsTilesStreamer();
+        st.radiusChunks = Math.max(1, Number(this._datasetStreaming?.radiusChunksBuildings ?? 4) || 4);
+        st.maxNewLoadsPerUpdate = 8;
+        st.updateEveryMs = Math.max(60, Number(this._datasetStreaming?.updateEveryMs ?? 200) || 200);
+        st.onMergedBuildings = (bldgs, count) => {
+          try {
+            // Build a fresh mesh for the current wanted chunks.
+            const cap = Math.max(0, Number(this._datasetBuildingsExtrude?.maxBuildings ?? 12000) || 12000);
+            const mesh = buildExtrudedBuildingsMesh(bldgs, { maxBuildings: cap });
+            this.osmBuildingsExtruded.setMesh(mesh);
+            // If we also have tile streamers active, keep tiles as the base (far LOD) and use extrusion as near detail.
+            const hasTilesBase = !!(this._buildingTilesStreamer || this._buildingTilesStreamerFar || this._buildingTilesStreamerSuperFar);
+            if (!hasTilesBase) this._activeBuildingsMode = 'extruded';
+            this._activeDatasetBuildingFootprints = Array.isArray(bldgs) ? bldgs.slice() : [];
+            this._datasetLoadStatus.buildingsCount = Number(count) || (Array.isArray(bldgs) ? bldgs.length : 0);
+            this._datasetLoadStatus.phase = 'loaded';
+            this._datasetLoadStatus.message = hasTilesBase
+              ? 'Loaded (buildings: tiles far + footprint-extruded near camera).'
+              : 'Loaded (buildings footprint tiles stream near camera).';
+          } catch { /* ignore */ }
+        };
+        try {
+          await st.init(entry.url);
+          this._buildingFootprintsTilesStreamer = st;
+          try { st.update(this.camera, { force: true }); } catch { /* ignore */ }
+        } catch (e) {
+          // Footprint tiles are optional in some builds; missing files should not break dataset load.
+          if (!entry.optional) throw e;
+          const msg = String(e?.message || e || 'Footprint tiles missing');
+          try {
+            this._datasetLoadStatus.message = `Footprint tiles missing (optional): ${msg}`;
+            this._renderEditorUi();
+          } catch { /* ignore */ }
+          try { st.dispose(); } catch { /* ignore */ }
+          this._buildingFootprintsTilesStreamer = null;
         }
       }
       }
@@ -981,14 +2723,31 @@ export class EditorApp {
 
     this.osmLines.setLinesPositions(new Float32Array(allVerts));
     const roadsFull = new Float32Array(roadInst);
+    const railsFull = new Float32Array(railInst);
+    const barriersFull = new Float32Array(barrierInst);
+    const powerLinesFull = new Float32Array(powerLineVerts);
+    const treesFull = new Float32Array(treeInst);
     const buildingsFull = new Float32Array(buildingInst);
+    const propsFull = new Float32Array(propsInst);
     const roadCountFull = Math.floor(roadsFull.length / floatsPerRoad);
+    const railCountFull = Math.floor(railsFull.length / floatsPerRail);
+    const barrierCountFull = Math.floor(barriersFull.length / floatsPerBarrier);
+    const powerLineCountFull = Math.floor(powerLinesFull.length / 6);
+    const treeCountFull = Math.floor(treesFull.length / floatsPerTrees);
     const buildingCountFull = Math.floor(buildingsFull.length / floatsPerInst);
+    const propsCountFull = Math.floor(propsFull.length / floatsPerProps);
+    const hasExtruded = wantsExtruded && buildingFootprints.length > 0;
+    const hasFootprints = wantsFootprints && buildingFootprints.length > 0;
+    try { this.osmRails.setInstances(railsFull, railCountFull); } catch { /* ignore */ }
+    try { this.osmBarriers.setInstances(barriersFull, barrierCountFull); } catch { /* ignore */ }
+    try { this.osmPowerLines.setLinesPositions(powerLinesFull); } catch { /* ignore */ }
+    try { this.osmTrees.setInstances(treesFull, treeCountFull); } catch { /* ignore */ }
+    try { this.osmProps.setInstances(propsFull, propsCountFull); } catch { /* ignore */ }
 
     // Camera-based streaming/culling for heavy overlays (modeled after the older viewer's chunk streamers).
     // For small datasets, upload everything as before.
     const isHugeMetro = String(datasetId || '').includes('hampton_roads');
-    const shouldStream = !!this._datasetStreaming?.enabled && (isHugeMetro || roadCountFull > 90000 || buildingCountFull > 25000);
+    const shouldStream = !!this._datasetStreaming?.enabled && !hasExtruded && (isHugeMetro || roadCountFull > 90000 || buildingCountFull > 25000);
     if (shouldStream) {
       this._activeDatasetStreamState = this._buildDatasetStreamState({
         datasetId,
@@ -1002,9 +2761,29 @@ export class EditorApp {
     } else {
       this._activeDatasetStreamState = null;
       this.osmRoads.setInstances(roadsFull, roadCountFull);
-      this.osmBuildings.setInstances(buildingsFull, buildingCountFull);
+      if (!hasExtruded) {
+        this.osmBuildings.setInstances(buildingsFull, buildingCountFull);
+        try { this.osmBuildingsExtruded.clear(); } catch { /* ignore */ }
+        this._activeBuildingsMode = 'boxes';
+      } else {
+        this.osmBuildings.setInstances(new Float32Array(0), 0);
+        this._activeBuildingsMode = 'extruded';
+      }
     }
-    this._datasetLoadStatus = { ...this._datasetLoadStatus, phase: 'loaded', message: 'Loaded.', roadsCount: roadCountFull, buildingsCount: buildingCountFull, lastError: '' };
+    this._datasetLoadStatus = {
+      ...this._datasetLoadStatus,
+      phase: 'loaded',
+      message: hasExtruded ? 'Loaded (extruded footprints).' : 'Loaded.',
+      roadsCount: roadCountFull,
+      roadLabelsCount: Array.isArray(this._activeRoadLabels) ? this._activeRoadLabels.length : 0,
+      railCount: railCountFull,
+      barrierCount: barrierCountFull,
+      powerLineCount: powerLineCountFull,
+      treeCount: treeCountFull,
+      buildingsCount: hasExtruded ? buildingFootprints.length : buildingCountFull,
+      propsCount: propsCountFull,
+      lastError: '',
+    };
     try { this._renderEditorUi(); } catch { /* ignore */ }
     if (Number.isFinite(boundsMin[0]) && this.map?.dataset?.fitToBounds) {
       // Optionally:
@@ -1012,18 +2791,49 @@ export class EditorApp {
       // - AND update map XY bounds to match dataset meters so painting aligns with real-world overlays.
       try {
         const b = this.map.bounds;
+        let appliedWorldBboxOverride = false;
+        // Reset world-scale visual bounds (used by the ocean plane only). We'll recompute below if applicable.
+        this._worldBoundsOverride = null;
+        // If we have a DEM bbox, compute projected meter bounds for stable elevation mapping.
+        try { if (originLonLat) computeHeightmapMeterBoundsFromBbox(this.map, originLonLat); } catch { /* ignore */ }
+
+        const demB = this.map?.heightmap?.meterBounds;
+        const useDemBounds = !!this._elevation?.fitWorldXYToDemBbox && !!demB && Number.isFinite(demB.minX) && Number.isFinite(demB.maxX) && Number.isFinite(demB.minY) && Number.isFinite(demB.maxY);
         // Dataset is rendered on XZ plane; map uses (X, Y) as ground plane in its schema.
         // IMPORTANT: Keep the overlay meter bounds as the world extents.
-        // Using the DEM bbox meters here will "shrink" the world if the DEM bbox is tighter than the OSM scene.
-        b.minX = boundsMin[0];
-        b.maxX = boundsMax[0];
-        b.minY = boundsMin[2];
-        b.maxY = boundsMax[2];
+        // NOTE: we can optionally drive world bounds from the DEM bbox to keep elevation mapping correct.
+        b.minX = useDemBounds ? demB.minX : boundsMin[0];
+        b.maxX = useDemBounds ? demB.maxX : boundsMax[0];
+        b.minY = useDemBounds ? demB.minY : boundsMin[2];
+        b.maxY = useDemBounds ? demB.maxY : boundsMax[2];
+
+        // Optional: render a larger background plane than the loaded dataset (e.g., whole Virginia),
+        // without changing what data is actually requested/streamed OR how the terrain is sampled.
+        try {
+          const wb = this.map?.worldBboxWgs84;
+          const bb = wb ? { minLon: wb.minLon, minLat: wb.minLat, maxLon: wb.maxLon, maxLat: wb.maxLat } : null;
+          const mb2 = (bb && originLonLat) ? computeMeterBoundsFromWgs84Bbox(bb, originLonLat) : null;
+          if (mb2 && Number.isFinite(mb2.minX) && Number.isFinite(mb2.maxX) && Number.isFinite(mb2.minY) && Number.isFinite(mb2.maxY)) {
+            this._worldBoundsOverride = {
+              minX: mb2.minX,
+              maxX: mb2.maxX,
+              minY: mb2.minY,
+              maxY: mb2.maxY,
+              // Keep vertical range consistent with the map/terrain.
+              minZ: b.minZ,
+              maxZ: b.maxZ,
+            };
+            appliedWorldBboxOverride = true;
+          }
+        } catch { /* ignore */ }
+
         // If we have a square height grid (common: 512x512), pad world extents to a square so the terrain
         // doesn't visually "squash" into a rectangle. This keeps overlay coordinates correct (adds margins).
-        if (this.map?.grid?.width === this.map?.grid?.height) makeBoundsSquareXY(b);
+        if (!appliedWorldBboxOverride && !useDemBounds && this.map?.grid?.width === this.map?.grid?.height) makeBoundsSquareXY(b);
         // Keep minZ/maxZ as-is (vertical range, set by heightmap).
         this.terrain.setBounds(b);
+        try { this._applyWaterFromMapBounds(); } catch { /* ignore */ }
+        this._applyTerrainWaterMask();
 
         // Export debug metrics for quick verification.
         try {
@@ -1041,9 +2851,37 @@ export class EditorApp {
 
       // Frame using the *final* map bounds (after optional squaring), otherwise the camera still frames the
       // original rectangular overlay extents and it looks like nothing changed.
-      const b2 = this.map?.bounds;
-      const min = [Number(b2?.minX) || boundsMin[0], 0, Number(b2?.minY) || boundsMin[2]];
-      const max = [Number(b2?.maxX) || boundsMax[0], 0, Number(b2?.maxY) || boundsMax[2]];
+      // World-scale bounds override (ocean plane) no longer changes map bounds, so framing stays dataset-focused.
+      const frameMinX = Number(this.map?.bounds?.minX) || boundsMin[0];
+      const frameMaxX = Number(this.map?.bounds?.maxX) || boundsMax[0];
+      const frameMinY = Number(this.map?.bounds?.minY) || boundsMin[2];
+      const frameMaxY = Number(this.map?.bounds?.maxY) || boundsMax[2];
+      const min = [frameMinX, 0, frameMinY];
+      const max = [frameMaxX, 0, frameMaxY];
+
+      // Hampton Roads: default initial framing to Virginia Beach (more intuitive than dataset centroid near Suffolk).
+      // Only do this once per map load so manual dataset switching keeps expected behavior.
+      try {
+        const tid = String(this.map?.templateId || '');
+        const isHr = tid.includes('hampton_roads') || String(datasetId || '').includes('hampton_roads');
+        if (isHr && !this._didInitialDatasetFrame && originLonLat) {
+          const olon = Number(originLonLat?.[0]);
+          const olat = Number(originLonLat?.[1]);
+          if (Number.isFinite(olon) && Number.isFinite(olat)) {
+            // Use a single known-good point for Virginia Beach (same as the Spawn button),
+            // and frame a modest area around it.
+            const [vx, vz] = projectLonLatMeters(-75.9780, 36.8529, olon, olat);
+            if (Number.isFinite(vx) && Number.isFinite(vz)) {
+              const r = 9000; // meters; "city-scale" starting view
+              min[0] = vx - r;
+              max[0] = vx + r;
+              min[2] = vz - r;
+              max[2] = vz + r;
+              this._didInitialDatasetFrame = true;
+            }
+          }
+        }
+      } catch { /* ignore */ }
       // Give it some Y extents so frameAABB doesn't collapse.
       min[1] = -5; max[1] = 5;
       this.camera.frameAABB(min, max);
@@ -1073,7 +2911,19 @@ export class EditorApp {
           }
         };
         applyGround(roadsFull, floatsPerRoad);
-        applyGround(buildingsFull, floatsPerInst);
+        if (!hasExtruded) applyGround(buildingsFull, floatsPerInst);
+        if (hasExtruded) {
+          // Approximate grounding: sample at building center and shift the whole building.
+          for (let i = 0; i < buildingFootprints.length; i++) {
+            const fp = buildingFootprints[i];
+            const cx = Number(fp?.centerXZ?.[0]);
+            const cz = Number(fp?.centerXZ?.[1]);
+            if (!Number.isFinite(cx) || !Number.isFinite(cz)) continue;
+            const baseY = heightAtWorld(this.map, cx, cz);
+            fp.minY = (Number(fp.minY) || 0) + baseY;
+            fp.maxY = (Number(fp.maxY) || 0) + baseY;
+          }
+        }
 
         // Re-upload / re-stream with grounded positions.
         if (shouldStream) {
@@ -1088,10 +2938,34 @@ export class EditorApp {
           this._updateDatasetStreaming(true);
         } else {
           this.osmRoads.setInstances(roadsFull, roadCountFull);
-          this.osmBuildings.setInstances(buildingsFull, buildingCountFull);
+          if (!hasExtruded) this.osmBuildings.setInstances(buildingsFull, buildingCountFull);
         }
       }
     }
+
+    if (hasExtruded) {
+      try {
+        const cap = Math.max(0, Number(this._datasetBuildingsExtrude?.maxBuildings ?? 12000) || 12000);
+        const mesh = buildExtrudedBuildingsMesh(buildingFootprints, { maxBuildings: cap });
+        this.osmBuildingsExtruded.setMesh(mesh);
+        this._activeBuildingsMode = 'extruded';
+      } catch (e) {
+        // Fallback to instanced boxes if extrusion fails.
+        try { this.osmBuildingsExtruded.clear(); } catch { /* ignore */ }
+        this._activeBuildingsMode = 'boxes';
+        this.osmBuildings.setInstances(buildingsFull, buildingCountFull);
+        try {
+          this._datasetLoadStatus.message = `Loaded (extrusion failed; using boxes): ${String(e?.message || e)}`;
+          this._renderEditorUi();
+        } catch { /* ignore */ }
+      }
+    } else {
+      try { this.osmBuildingsExtruded.clear(); } catch { /* ignore */ }
+      this._activeBuildingsMode = 'boxes';
+    }
+
+    this._activeDatasetBuildingFootprints = hasFootprints ? buildingFootprints.slice() : [];
+    this._indoorsLastDebugUpdateMs = 0;
   }
 
   _buildDatasetStreamState({ datasetId, roadsFull, buildingsFull, floatsPerRoad, floatsPerInst, chunkSizeMeters }) {
@@ -1195,6 +3069,84 @@ export class EditorApp {
       this._autosaveTimer = null;
       try { if (this.map) this.store.saveMap(this.map); } catch { /* ignore */ }
     }, 400);
+  }
+
+  _updateIndoorsDebug(nowMs) {
+    if (!this._indoors?.enabled || !this._indoors?.debug) return;
+    const everyMs = 250;
+    if ((nowMs - (this._indoorsLastDebugUpdateMs || 0)) < everyMs) return;
+    this._indoorsLastDebugUpdateMs = nowMs;
+
+    const footprints = Array.isArray(this._activeDatasetBuildingFootprints) ? this._activeDatasetBuildingFootprints : [];
+    if (!footprints.length) {
+      try { this.indoorDebugLines.setLinesPositions(new Float32Array(0)); } catch { /* ignore */ }
+      return;
+    }
+
+    const camX = Number(this.camera?.position?.[0] || 0);
+    const camZ = Number(this.camera?.position?.[2] || 0);
+    const r = Math.max(10, Number(this._indoors?.radiusMeters ?? 140) || 140);
+    const r2 = r * r;
+    const maxB = Math.max(1, Number(this._indoors?.maxBuildings ?? 60) || 60);
+
+    /** @type {{ fp: any, d2: number }[]} */
+    const picked = [];
+    for (let i = 0; i < footprints.length; i++) {
+      const fp = footprints[i];
+      const bx = Number(fp?.centerXZ?.[0]);
+      const bz = Number(fp?.centerXZ?.[1]);
+      if (!Number.isFinite(bx) || !Number.isFinite(bz)) continue;
+      const dx = bx - camX;
+      const dz = bz - camZ;
+      const d2 = dx * dx + dz * dz;
+      if (d2 > r2) continue;
+      picked.push({ fp, d2 });
+    }
+    picked.sort((a, b) => a.d2 - b.d2);
+    if (picked.length > maxB) picked.length = maxB;
+
+    /** @type {number[]} */
+    const verts = [];
+    const worldSeed = String(this._indoors?.seed || 'indoors_v1');
+    for (let i = 0; i < picked.length; i++) {
+      const fp = picked[i].fp;
+      let plan = null;
+      // Use generated plan's idU32 as cache key.
+      const tmp = generateIndoorFloorplan(fp, { worldSeed });
+      if (!tmp || !Number.isFinite(tmp.idU32)) continue;
+      const key = tmp.idU32 >>> 0;
+      plan = this._indoorsCache.get(key) || tmp;
+      this._indoorsCache.set(key, plan);
+
+      const lines = buildIndoorDebugLinesFromFloorplan(plan, { maxRooms: 40 });
+      for (let j = 0; j < lines.length; j++) verts.push(lines[j]);
+    }
+
+    try { this.indoorDebugLines.setLinesPositions(new Float32Array(verts)); } catch { /* ignore */ }
+  }
+
+  _updateNearestBuildingInspect() {
+    if (!this._inspect?.enabled) return;
+    const footprints = Array.isArray(this._activeDatasetBuildingFootprints) ? this._activeDatasetBuildingFootprints : [];
+    if (!footprints.length) {
+      this._inspect.nearestBuilding = null;
+      return;
+    }
+    const camX = Number(this.camera?.position?.[0] || 0);
+    const camZ = Number(this.camera?.position?.[2] || 0);
+    let best = null;
+    let bestD2 = Infinity;
+    for (let i = 0; i < footprints.length; i++) {
+      const fp = footprints[i];
+      const bx = Number(fp?.centerXZ?.[0]);
+      const bz = Number(fp?.centerXZ?.[1]);
+      if (!Number.isFinite(bx) || !Number.isFinite(bz)) continue;
+      const dx = bx - camX;
+      const dz = bz - camZ;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < bestD2) { bestD2 = d2; best = fp; }
+    }
+    this._inspect.nearestBuilding = best;
   }
 
   _applyBrushFromPointer() {
@@ -1365,34 +3317,588 @@ export class EditorApp {
     const dt = (now - this._lastFrameMs) / 1000;
     this._lastFrameMs = now;
 
+    // Adaptive streaming budgets (tiles): adjust load rates based on smoothed frame time.
+    try {
+      const ms = Math.max(0.0, Math.min(250.0, dt * 1000.0));
+      const sb = this._streamBudget;
+      if (sb && sb.enabled) {
+        const a = 0.10; // EMA alpha
+        sb.emaFrameMs = (Number(sb.emaFrameMs) || 16.7) * (1.0 - a) + ms * a;
+        const since = now - (Number(sb.lastAdjustMs) || 0);
+        if (since > 450) {
+          sb.lastAdjustMs = now;
+          const ema = Number(sb.emaFrameMs) || 16.7;
+          const target = 16.7;
+          const good = ema < target * 1.10;
+          const bad = ema > target * 1.70;
+
+          const tweak = (st, { minBudget, maxBudget, minEvery, maxEvery }) => {
+            if (!st) return;
+            const curB = Math.max(1, Math.floor(Number(st.maxNewLoadsPerUpdate) || 1));
+            const curE = Math.max(30, Math.floor(Number(st.updateEveryMs) || 160));
+            let nb = curB;
+            let ne = curE;
+            if (good) { nb = curB + 6; ne = curE - 10; }
+            if (bad) { nb = curB - 8; ne = curE + 30; }
+            nb = Math.max(minBudget, Math.min(maxBudget, nb));
+            ne = Math.max(minEvery, Math.min(maxEvery, ne));
+            st.maxNewLoadsPerUpdate = nb;
+            st.updateEveryMs = ne;
+          };
+
+          // Tune per-layer: near should stay modest; far/super-far can ramp higher.
+          tweak(this._buildingTilesStreamer, { minBudget: 4, maxBudget: 28, minEvery: 50, maxEvery: 260 });
+          tweak(this._buildingTilesStreamerFar, { minBudget: 6, maxBudget: 140, minEvery: 50, maxEvery: 320 });
+          tweak(this._buildingTilesStreamerSuperFar, { minBudget: 6, maxBudget: 180, minEvery: 50, maxEvery: 400 });
+        }
+      }
+    } catch { /* ignore */ }
+
     // Canvas aspect
     this.camera.setAspect(this.canvas.width, this.canvas.height);
     if (this.gameplayEnabled) this.player.tick(dt, this.camera, this._keys);
     else this.camera.tick(dt);
 
-    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-    gl.clearColor(0.02, 0.03, 0.05, 1);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    // Live compass: update every frame (cheap; only touches transform when heading changes).
+    try { this._updateHudCompass(now); } catch { /* ignore */ }
+
+    // Update top city label from camera location (throttled).
+    try {
+      const since = now - (Number(this._lastCityLabelUpdateMs) || 0);
+      if (since > 220) {
+        this._lastCityLabelUpdateMs = now;
+        this._updateCityLabel();
+      }
+    } catch { /* ignore */ }
+
+    const canvasW = this.canvas.width;
+    const canvasH = this.canvas.height;
+
+    const usePostFx = !!(this.postfx?.ready && this._postfx?.enabled);
+    if (usePostFx) {
+      this.postfx.enabled = true;
+      this.postfx.exposure = Number(this._postfx.exposure ?? 1.0) || 1.0;
+      this.postfx.avgLum = Number(this._postfx.avgLum ?? 1.0) || 1.0;
+      this.postfx.enableAutoExposure = !!this._postfx.enableAutoExposure;
+      this.postfx.autoExposureSpeed = Number(this._postfx.autoExposureSpeed ?? 1.5) || 1.5;
+      this.postfx.enableBloom = !!this._postfx.enableBloom;
+      this.postfx.bloomStrength = Number(this._postfx.bloomStrength ?? 0.6) || 0.6;
+      this.postfx.bloomThreshold = Number(this._postfx.bloomThreshold ?? 50.0) || 50.0;
+      this.postfx.bloomRadius = Number(this._postfx.bloomRadius ?? 2.0) || 2.0;
+      this.postfx.beginScene({ w: canvasW, h: canvasH });
+    } else {
+      try { gl.bindFramebuffer(gl.FRAMEBUFFER, null); } catch { /* ignore */ }
+      gl.viewport(0, 0, canvasW, canvasH);
+      gl.clearColor(0.02, 0.03, 0.05, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    }
+
+    // Sky (draw first; no depth)
+    if (this._sky?.enabled && this.sky?.ready) {
+      const t = (now * 0.00004) % (Math.PI * 2);
+      const sunDir = [Math.cos(t) * 0.35, 0.85, Math.sin(t) * 0.35];
+      this.sky.render({
+        topColor: this._sky.topColor,
+        bottomColor: this._sky.bottomColor,
+        sunDir,
+        sunIntensity: Number(this._sky.sunIntensity ?? 1.0) || 1.0,
+        starIntensity: Number(this._sky.starIntensity ?? 0.0) || 0.0,
+      });
+    }
 
     if (this.map) {
       this.terrain.render(this.camera.viewProj);
+      // Ocean plane background (optional). Render before OSM water so detailed polygons can draw on top.
+      if (this._water?.enabled) {
+        try {
+          this.water.opacity = Number(this._water?.opacity ?? 0.55) || 0.55;
+          this.water.levelY = Number(this._water?.levelY ?? 0.0) || 0.0;
+          this.water.render(this.camera.viewProj, { timeSec: now * 0.001 });
+        } catch { /* ignore */ }
+      }
+      // OSM water (polygons) + waterways, if a geojson-wgs84-water dataset is loaded.
+      try {
+        this.osmWater.render(this.camera.viewProj);
+        this.osmWaterways.render(this.camera.viewProj, { lightDir: [0.25, 0.95, 0.25] });
+        this.osmWaterShoreline.render(this.camera.viewProj, { color: [0.85, 0.95, 1.0, 0.55], depthTest: true });
+      } catch { /* ignore */ }
+      // State outline is a separate layer so it can be styled independently.
+      try { this.osmLinesState.render(this.camera.viewProj, { color: [0.25, 0.85, 1.0, 0.55], depthTest: false }); } catch { /* ignore */ }
       this.osmLines.render(this.camera.viewProj, { color: [0.98, 0.65, 0.22, 0.65], depthTest: false });
       // Keep streamed overlays updated as the camera moves.
       try { this._updateDatasetStreaming(false); } catch { /* ignore */ }
+      try { if (this._buildingTilesStreamer) this._buildingTilesStreamer.update(this.camera, { force: false }); } catch { /* ignore */ }
+      try { if (this._buildingTilesStreamerFar) this._buildingTilesStreamerFar.update(this.camera, { force: false }); } catch { /* ignore */ }
+      try { if (this._buildingTilesStreamerSuperFar) this._buildingTilesStreamerSuperFar.update(this.camera, { force: false }); } catch { /* ignore */ }
+      try { if (this._buildingFootprintsTilesStreamer) this._buildingFootprintsTilesStreamer.update(this.camera, { force: false }); } catch { /* ignore */ }
       this.osmRoads.render(this.camera.viewProj, { lightDir: [0.25, 0.95, 0.25] });
-      this.osmBuildings.render(this.camera.viewProj);
+      // Extra detail layers
+      this.osmRails.render(this.camera.viewProj, { lightDir: [0.25, 0.95, 0.25] });
+      this.osmBarriers.render(this.camera.viewProj, { lightDir: [0.25, 0.95, 0.25] });
+      this.osmTrees.render(this.camera.viewProj, { lightDir: [0.25, 0.95, 0.25] });
+      this.osmPowerLines.render(this.camera.viewProj, { color: [0.78, 0.80, 0.86, 0.45], depthTest: true });
+      const hasNearExtruded = !!this._buildingFootprintsTilesStreamer && !!this.osmBuildingsExtruded?.hasMesh;
+      if (this._activeBuildingsMode === 'extruded') this.osmBuildingsExtruded.render(this.camera.viewProj);
+      else if (this._activeBuildingsMode === 'tiles_lod') {
+        // Crossfade between:
+        // - LOD2: super-far mass
+        // - LOD0: mid blocks
+        // - LOD1: near buildings
+        const camX = Number(this.camera?.position?.[0] ?? 0);
+        const camZ = Number(this.camera?.position?.[2] ?? 0);
+        const camY = Number(this.camera?.position?.[1] ?? 0);
+        const cs1 = Number(this._buildingTilesStreamer?.chunkSizeMeters ?? 512) || 512;
+        const r1 = Math.max(1, Number(this._buildingTilesStreamer?.radiusChunks ?? 6) || 6);
+        const inner10 = Math.max(0, (r1 - 1) * cs1);
+        const outer10 = r1 * cs1;
+
+        const cs0 = Number(this._buildingTilesStreamerFar?.chunkSizeMeters ?? (cs1 * 4)) || (cs1 * 4);
+        const r0 = Math.max(r1 + 2, Number(this._buildingTilesStreamerFar?.radiusChunks ?? 20) || 20);
+        const inner20 = Math.max(0, (r0 - 2) * cs0);
+        const outer20 = r0 * cs0;
+        const hasLod2 = !!this._buildingTilesStreamerSuperFar;
+        // Even in "full world" mode, frustum culling should stay on (it doesn't affect streaming, only draw cost).
+        const cullEnabled = true;
+        // Fog: start around the LOD0<->LOD1 band, end well into the distance. Hides LOD seams and adds depth.
+        const fogStart = Math.max(outer10 * 0.9, 1200);
+        const fogEnd = Math.max(fogStart + 1, Math.min(Number(this.camera?.far ?? 50000) || 50000, fogStart * 6.0));
+        const fog = { cameraPos: [camX, camY, camZ], color: [0.70, 0.78, 0.90], start: fogStart, end: fogEnd };
+        // Bands:
+        // - LOD1 fades OUT across (inner10..outer10)
+        // - LOD0 fades IN across (inner10..outer10)
+        // - If LOD2 exists: LOD0 fades OUT across (inner20..outer20), and LOD2 fades IN across (inner20..outer20)
+        const fadeLod1 = { cameraX: camX, cameraZ: camZ, bands: [{ inner: inner10, outer: outer10, invert: true }] };
+        const fadeLod0 = hasLod2
+          ? { cameraX: camX, cameraZ: camZ, bands: [{ inner: inner10, outer: outer10, invert: false }, { inner: inner20, outer: outer20, invert: true }] }
+          : { cameraX: camX, cameraZ: camZ, bands: [{ inner: inner10, outer: outer10, invert: false }] };
+        const fadeLod2 = { cameraX: camX, cameraZ: camZ, bands: [{ inner: inner20, outer: outer20, invert: false }] };
+
+        if (hasLod2) this.osmBuildingsTilesSuperFar.render(this.camera.viewProj, { fade: fadeLod2, fog, cull: { enabled: cullEnabled } });
+        this.osmBuildingsTilesFar.render(this.camera.viewProj, { fade: fadeLod0, fog, cull: { enabled: cullEnabled } });
+        // If we have near-camera footprint extrusion, use it as near LOD and skip LOD1 boxes.
+        if (!hasNearExtruded) this.osmBuildingsTiles.render(this.camera.viewProj, { fade: fadeLod1, fog, cull: { enabled: cullEnabled } });
+        else this.osmBuildingsExtruded.render(this.camera.viewProj);
+      } else if (this._activeBuildingsMode === 'tiles') {
+        const camX = Number(this.camera?.position?.[0] ?? 0);
+        const camY = Number(this.camera?.position?.[1] ?? 0);
+        const camZ = Number(this.camera?.position?.[2] ?? 0);
+        const fogStart = Math.max(900, Math.min(4500, (Number(this.camera?._dist) || 0) * 0.9));
+        const fogEnd = Math.max(fogStart + 1, Math.min(Number(this.camera?.far ?? 50000) || 50000, fogStart * 6.0));
+        const fog = { cameraPos: [camX, camY, camZ], color: [0.70, 0.78, 0.90], start: fogStart, end: fogEnd };
+        if (hasNearExtruded) {
+          // Fade tiles in beyond the footprint-tile radius to reduce double-coverage.
+          const cs = Number(this._buildingFootprintsTilesStreamer?.chunkSizeMeters ?? 512) || 512;
+          const r = Math.max(1, Number(this._buildingFootprintsTilesStreamer?.radiusChunks ?? 3) || 3);
+          const inner = Math.max(0, (r - 1) * cs);
+          const outer = r * cs;
+          const fade = { cameraX: camX, cameraZ: camZ, bands: [{ inner, outer, invert: false }] };
+          this.osmBuildingsTiles.render(this.camera.viewProj, { fog, fade, cull: { enabled: true } });
+          this.osmBuildingsExtruded.render(this.camera.viewProj);
+        } else {
+          this.osmBuildingsTiles.render(this.camera.viewProj, { fog, cull: { enabled: true } });
+        }
+      }
+      else this.osmBuildings.render(this.camera.viewProj, { facade: 1.0 });
+      this.osmProps.render(this.camera.viewProj);
+      try { this._updateIndoorsDebug(now); } catch { /* ignore */ }
+      try { this._updateNearestBuildingInspect(); } catch { /* ignore */ }
+      if (this._indoors?.enabled && this._indoors?.debug) {
+        this.indoorDebugLines.render(this.camera.viewProj, { color: [0.22, 0.92, 0.70, 0.80], depthTest: false });
+      }
       this.instances.render(this.camera.viewProj);
       this._updatePlayerViz();
       this.playerViz.render(this.camera.viewProj);
       if (this._pointer.down && this._pointer.painting && (this.tool === 'paint' || this.tool === 'sculpt')) this._applyBrushFromPointer();
     }
+
+    if (usePostFx) {
+      this.postfx.endScene({ canvasW, canvasH });
+    }
+
+    // 2D overlay labels (draw last, after postfx resolve).
+    try { this._renderRoadLabels2d(); } catch { /* ignore */ }
+  }
+
+  _resizeLabelCanvasToGl() {
+    const c = this._labelCanvas;
+    if (!c) return;
+    const w = this.canvas?.width || 1;
+    const h = this.canvas?.height || 1;
+    if (c.width !== w) c.width = w;
+    if (c.height !== h) c.height = h;
+  }
+
+  _renderRoadLabels2d() {
+    const ctx = this._labelCtx;
+    const c = this._labelCanvas;
+    if (!ctx || !c) return;
+    this._resizeLabelCanvasToGl();
+
+    // Always clear; labels are dynamic with camera movement.
+    ctx.clearRect(0, 0, c.width, c.height);
+
+    if (!this.map) return;
+    if (!this._labels?.enabled) return;
+    // If labels are baked into the terrain texture, don't also draw the screen-space overlay.
+    if (this._labels?.bakeToTerrain) return;
+    const labels = this._activeRoadLabels;
+    if (!Array.isArray(labels) || labels.length === 0) return;
+
+    const vp = this.camera?.viewProj;
+    if (!vp) return;
+
+    const maxDraw = Math.max(0, Math.floor(Number(this._labels?.maxDraw ?? 280) || 280));
+    const baseCellPx = Math.max(20, Math.floor(Number(this._labels?.cellPx ?? 90) || 90));
+    const dist = Math.max(1e-3, Number(this.camera?._dist) || 0);
+    // Scale labels with zoom (wheel) so they stay readable up close, and de-clutter when zoomed out.
+    // This is intentionally gentle: a ~100x zoom-out shrinks labels by ~35%.
+    const zoomScale = clamp(Math.pow(180 / dist, 0.15), 0.65, 1.35);
+    const cellPx = Math.max(20, Math.floor(baseCellPx * zoomScale));
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    // Hint for better glyph positioning (where supported).
+    try { ctx.fontKerning = 'normal'; } catch { /* ignore */ }
+
+    const occ = new Set(); // coarse collision grid; key = `${bx},${by}`
+    const tmp = vec4.create();
+    const tmp2 = vec4.create();
+    let drawn = 0;
+
+    const kindTone = (kind) => {
+      const h = String(kind || '').toLowerCase();
+      if (h === 'motorway') return { fg: 'rgba(238,245,255,0.98)', plate: 'rgba(54,115,210,0.40)', plateStroke: 'rgba(140,190,255,0.22)' };
+      if (h === 'trunk') return { fg: 'rgba(238,245,255,0.98)', plate: 'rgba(70,140,220,0.34)', plateStroke: 'rgba(140,190,255,0.18)' };
+      if (h === 'primary') return { fg: 'rgba(245,248,255,0.98)', plate: 'rgba(255,170,70,0.28)', plateStroke: 'rgba(255,210,160,0.18)' };
+      if (h === 'secondary') return { fg: 'rgba(245,248,255,0.98)', plate: 'rgba(255,210,120,0.22)', plateStroke: 'rgba(255,240,200,0.14)' };
+      if (h === 'tertiary') return { fg: 'rgba(242,246,255,0.98)', plate: 'rgba(255,255,255,0.14)', plateStroke: 'rgba(255,255,255,0.10)' };
+      return { fg: 'rgba(236,242,255,0.98)', plate: 'rgba(0,0,0,0.18)', plateStroke: 'rgba(255,255,255,0.10)' };
+    };
+
+    const roundRectPath = (x, y, w, h, r) => {
+      const rr = Math.max(0, Math.min(r, Math.min(w, h) * 0.5));
+      ctx.beginPath();
+      ctx.moveTo(x + rr, y);
+      ctx.arcTo(x + w, y, x + w, y + h, rr);
+      ctx.arcTo(x + w, y + h, x, y + h, rr);
+      ctx.arcTo(x, y + h, x, y, rr);
+      ctx.arcTo(x, y, x + w, y, rr);
+      ctx.closePath();
+    };
+
+    for (let i = 0; i < labels.length; i++) {
+      if (drawn >= maxDraw) break;
+      const lab = labels[i];
+      const x = Number(lab?.x);
+      const z = Number(lab?.z);
+      const text = String(lab?.text || '').trim();
+      if (!Number.isFinite(x) || !Number.isFinite(z) || !text) continue;
+
+      const y = this._heightAtXY(x, z) + 0.35;
+      tmp[0] = x; tmp[1] = y; tmp[2] = z; tmp[3] = 1.0;
+      vec4.transformMat4(tmp, tmp, vp);
+      const w = tmp[3];
+      if (!(w > 0)) continue;
+      const ndcX = tmp[0] / w;
+      const ndcY = tmp[1] / w;
+      const ndcZ = tmp[2] / w;
+      if (ndcX < -1 || ndcX > 1 || ndcY < -1 || ndcY > 1) continue;
+      // Clip Z: tolerate a bit since depth ranges can vary; just reject far-behind.
+      if (ndcZ < -2 || ndcZ > 2) continue;
+
+      const sx = (ndcX * 0.5 + 0.5) * c.width;
+      const sy = (-ndcY * 0.5 + 0.5) * c.height;
+      if (!Number.isFinite(sx) || !Number.isFinite(sy)) continue;
+
+      const pri = Number(lab?.priority) || 0;
+      const baseSize = (pri >= 4) ? 15 : (pri >= 2 ? 14 : 13);
+      const size = Math.max(10, Math.round(baseSize * zoomScale));
+      ctx.font = `800 ${size}px system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif`;
+
+      // Fade: deemphasize low-priority labels and distant labels.
+      const priAlpha = clamp((pri - 0.25) / 5.0, 0.25, 1.0);
+      const distAlpha = clamp(Math.pow(zoomScale, 0.85), 0.55, 1.0);
+      const alpha = clamp(priAlpha * distAlpha, 0.18, 1.0);
+      if (alpha < 0.2 && pri < 0.8) continue;
+
+      // Compute a screen-space angle from the road tangent (project two points).
+      let ang = 0;
+      const dirXw = Number(lab?.dirX);
+      const dirZw = Number(lab?.dirZ);
+      if (Number.isFinite(dirXw) && Number.isFinite(dirZw) && (Math.abs(dirXw) + Math.abs(dirZw) > 1e-6)) {
+        const step = 18; // meters
+        tmp2[0] = x + dirXw * step;
+        tmp2[1] = y;
+        tmp2[2] = z + dirZw * step;
+        tmp2[3] = 1.0;
+        vec4.transformMat4(tmp2, tmp2, vp);
+        const w2 = tmp2[3];
+        if (w2 > 0) {
+          const ndcX2 = tmp2[0] / w2;
+          const ndcY2 = tmp2[1] / w2;
+          const sx2 = (ndcX2 * 0.5 + 0.5) * c.width;
+          const sy2 = (-ndcY2 * 0.5 + 0.5) * c.height;
+          const dxs = sx2 - sx;
+          const dys = sy2 - sy;
+          if (Number.isFinite(dxs) && Number.isFinite(dys) && (Math.abs(dxs) + Math.abs(dys) > 1e-3)) {
+            ang = Math.atan2(dys, dxs);
+            // Keep text upright-ish.
+            if (ang > Math.PI * 0.5) ang -= Math.PI;
+            if (ang < -Math.PI * 0.5) ang += Math.PI;
+          }
+        }
+      }
+
+      // Measure bounds for collision (rotated rect -> AABB).
+      const m = ctx.measureText(text);
+      const isRef = !!lab?.isRef;
+      const padX = (isRef ? 9 : 7) * zoomScale;
+      const padY = (isRef ? 6 : 5) * zoomScale;
+      const tw = Math.max(6, Number(m.width) || 0);
+      const th = Math.max(10, size * 1.1);
+      const rw = tw + padX * 2;
+      const rh = th + padY * 2;
+      const ca = Math.cos(ang);
+      const sa = Math.sin(ang);
+      const aabbW = Math.abs(rw * ca) + Math.abs(rh * sa);
+      const aabbH = Math.abs(rw * sa) + Math.abs(rh * ca);
+
+      const bx0 = Math.floor((sx - aabbW * 0.5) / cellPx);
+      const bx1 = Math.floor((sx + aabbW * 0.5) / cellPx);
+      const by0 = Math.floor((sy - aabbH * 0.5) / cellPx);
+      const by1 = Math.floor((sy + aabbH * 0.5) / cellPx);
+      let blocked = false;
+      for (let by = by0; by <= by1 && !blocked; by++) {
+        for (let bx = bx0; bx <= bx1; bx++) {
+          const key = `${bx},${by}`;
+          if (occ.has(key)) { blocked = true; break; }
+        }
+      }
+      if (blocked) continue;
+      for (let by = by0; by <= by1; by++) {
+        for (let bx = bx0; bx <= bx1; bx++) {
+          occ.add(`${bx},${by}`);
+        }
+      }
+
+      // Readability: dark stroke + soft shadow.
+      ctx.save();
+      ctx.translate(sx, sy);
+      if (ang) ctx.rotate(ang);
+
+      ctx.globalAlpha = alpha;
+      ctx.shadowColor = 'rgba(0,0,0,0.55)';
+      ctx.shadowBlur = Math.round(6 * zoomScale);
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = Math.round(2 * zoomScale);
+
+      const tone = kindTone(lab?.kind);
+      const x0 = -rw * 0.5;
+      const y0 = -rh * 0.5;
+      // Plate: refs always get a plate; names get one when zoomed out to keep legibility.
+      const wantPlate = isRef || zoomScale < 0.95 || pri < 1.2;
+      if (wantPlate) {
+        roundRectPath(x0, y0, rw, rh, (isRef ? 10 : 9) * zoomScale);
+        ctx.fillStyle = isRef ? 'rgba(0,0,0,0.56)' : tone.plate;
+        ctx.fill();
+        ctx.shadowBlur = 0;
+        // Keep the plate border extremely subtle (borders easily read as "weird outlines").
+        ctx.lineWidth = Math.max(1, Math.round(1.0 * zoomScale));
+        ctx.strokeStyle = isRef ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.06)';
+        ctx.stroke();
+        ctx.shadowBlur = Math.round(6 * zoomScale);
+        ctx.shadowOffsetY = Math.round(2 * zoomScale);
+      }
+
+      // Softer halo: shadow-underpaint (no hard strokeText outline).
+      // This reads much more "production map" than a crisp outline.
+      const fill = isRef ? 'rgba(245,250,255,0.98)' : tone.fg;
+      ctx.shadowColor = 'rgba(0,0,0,0.70)';
+      ctx.shadowBlur = Math.round(10 * zoomScale);
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = Math.round(2 * zoomScale);
+      // Underpaint pass (shadow applied).
+      ctx.fillStyle = fill;
+      ctx.fillText(text, 0, 0);
+      // Crisp pass (no shadow).
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = fill;
+      ctx.fillText(text, 0, 0);
+
+      ctx.restore();
+
+      drawn++;
+    }
+  }
+
+  _ensureTerrainLabelsCanvas(sizePx) {
+    const s = Math.max(256, Math.min(8192, Math.floor(Number(sizePx) || 2048)));
+    let c = this._labelsTerrainCanvas;
+    if (!c) {
+      c = document.createElement('canvas');
+      this._labelsTerrainCanvas = c;
+      this._labelsTerrainCtx = /** @type {CanvasRenderingContext2D|null} */ (c.getContext('2d'));
+    }
+    if (c.width !== s) c.width = s;
+    if (c.height !== s) c.height = s;
+    return c;
+  }
+
+  _bakeRoadLabelsToTerrainTexture() {
+    if (!this.map || !this.terrain?.ready) return;
+    const enabled = !!this._labels?.enabled;
+    const bake = !!this._labels?.bakeToTerrain;
+    const labels = this._activeRoadLabels;
+    if (!enabled || !bake || !Array.isArray(labels) || labels.length === 0) {
+      try { this.terrain.clearLabels(); } catch { /* ignore */ }
+      return;
+    }
+
+    const b = this.map?.bounds;
+    if (!b) return;
+    const minX = Number(b.minX) || 0;
+    const maxX = Number(b.maxX) || 0;
+    const minY = Number(b.minY) || 0;
+    const maxY = Number(b.maxY) || 0;
+    const sizeX = Math.max(1e-6, maxX - minX);
+    const sizeZ = Math.max(1e-6, maxY - minY);
+
+    const texSize = Number(this._labels?.terrainTexSize ?? 2048) || 2048;
+    const c = this._ensureTerrainLabelsCanvas(texSize);
+    const ctx = this._labelsTerrainCtx;
+    if (!ctx) return;
+
+    ctx.clearRect(0, 0, c.width, c.height);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    try { ctx.fontKerning = 'normal'; } catch { /* ignore */ }
+
+    const maxDraw = Math.max(0, Math.floor(Number(this._labels?.terrainMaxDraw ?? 5000) || 5000));
+    const cellPx = Math.max(18, Math.floor(c.width / 32)); // coarse de-clutter grid
+    const occ = new Set();
+    let drawn = 0;
+
+    const kindTone = (kind) => {
+      const h = String(kind || '').toLowerCase();
+      if (h === 'motorway') return { fg: 'rgba(250,252,255,0.95)' };
+      if (h === 'trunk') return { fg: 'rgba(250,252,255,0.92)' };
+      if (h === 'primary') return { fg: 'rgba(252,252,252,0.90)' };
+      if (h === 'secondary') return { fg: 'rgba(252,252,252,0.88)' };
+      return { fg: 'rgba(250,250,250,0.84)' };
+    };
+
+    for (let i = 0; i < labels.length; i++) {
+      if (drawn >= maxDraw) break;
+      const lab = labels[i];
+      const x = Number(lab?.x);
+      const z = Number(lab?.z);
+      const text = String(lab?.text || '').trim();
+      if (!Number.isFinite(x) || !Number.isFinite(z) || !text) continue;
+
+      // Map world (x,z) to terrain UV:
+      // u = (x - minX) / sizeX
+      // v = (maxY - z) / sizeZ   (matches terrain's north-up mapping)
+      const u = (x - minX) / sizeX;
+      const v = (maxY - z) / sizeZ;
+      if (u < 0 || u > 1 || v < 0 || v > 1) continue;
+      const sx = u * c.width;
+      const sy = v * c.height;
+
+      const pri = Number(lab?.priority) || 0;
+      const baseSize = (pri >= 4) ? 18 : (pri >= 2 ? 16 : 14);
+      const size = Math.max(11, Math.min(22, Math.round(baseSize)));
+      ctx.font = `800 ${size}px system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif`;
+
+      // Approximate rotated AABB for occupancy (good enough).
+      const m = ctx.measureText(text);
+      const tw = Math.max(6, Number(m.width) || 0);
+      const th = Math.max(10, size * 1.1);
+      const rw = tw + 12;
+      const rh = th + 10;
+      const bx0 = Math.floor((sx - rw * 0.5) / cellPx);
+      const bx1 = Math.floor((sx + rw * 0.5) / cellPx);
+      const by0 = Math.floor((sy - rh * 0.5) / cellPx);
+      const by1 = Math.floor((sy + rh * 0.5) / cellPx);
+      let blocked = false;
+      for (let by = by0; by <= by1 && !blocked; by++) {
+        for (let bx = bx0; bx <= bx1; bx++) {
+          const key = `${bx},${by}`;
+          if (occ.has(key)) { blocked = true; break; }
+        }
+      }
+      if (blocked) continue;
+      for (let by = by0; by <= by1; by++) {
+        for (let bx = bx0; bx <= bx1; bx++) occ.add(`${bx},${by}`);
+      }
+
+      // Rotation from road direction (in world); since our texture maps x->right, z->up (north),
+      // and v is flipped, use atan2(-dirZ, dirX) so text follows the road in texture space.
+      let ang = 0;
+      const dirX = Number(lab?.dirX);
+      const dirZ = Number(lab?.dirZ);
+      if (Number.isFinite(dirX) && Number.isFinite(dirZ) && (Math.abs(dirX) + Math.abs(dirZ) > 1e-6)) {
+        ang = Math.atan2(-dirZ, dirX);
+        if (ang > Math.PI * 0.5) ang -= Math.PI;
+        if (ang < -Math.PI * 0.5) ang += Math.PI;
+      }
+
+      ctx.save();
+      ctx.translate(sx, sy);
+      if (ang) ctx.rotate(ang);
+
+      // Halo + fill (map-like).
+      ctx.shadowColor = 'rgba(0,0,0,0.40)';
+      ctx.shadowBlur = 6;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 1;
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = 'rgba(0,0,0,0.55)';
+      ctx.strokeText(text, 0, 0);
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = 'rgba(0,0,0,0.75)';
+      ctx.strokeText(text, 0, 0);
+
+      const tone = kindTone(lab?.kind);
+      ctx.fillStyle = tone.fg;
+      ctx.fillText(text, 0, 0);
+
+      ctx.restore();
+      drawn++;
+    }
+
+    try {
+      const img = ctx.getImageData(0, 0, c.width, c.height);
+      const u8 = new Uint8Array(img.data.buffer);
+      this.terrain.uploadLabelsRgba(c.width, c.height, u8);
+    } catch {
+      // If getImageData fails (tainted canvas / memory), just disable.
+      try { this.terrain.clearLabels(); } catch { /* ignore */ }
+    }
   }
 
   dispose() {
     try { this.terrain.dispose(); } catch { /* ignore */ }
+    try { this.water.dispose(); } catch { /* ignore */ }
+    try { this.osmWater.dispose(); } catch { /* ignore */ }
+    try { this.osmWaterShoreline.dispose(); } catch { /* ignore */ }
+    try { this.osmWaterways.dispose(); } catch { /* ignore */ }
+    try { this.osmPowerLines.dispose(); } catch { /* ignore */ }
     try { this.osmLines.setLinesPositions(new Float32Array(0)); } catch { /* ignore */ }
     try { this.osmRoads.dispose(); } catch { /* ignore */ }
+    try { this.osmRails.dispose(); } catch { /* ignore */ }
+    try { this.osmBarriers.dispose(); } catch { /* ignore */ }
+    try { this.osmTrees.dispose(); } catch { /* ignore */ }
     try { this.osmBuildings.dispose(); } catch { /* ignore */ }
+    try { this.osmBuildingsTiles.dispose(); } catch { /* ignore */ }
+    try { this.osmBuildingsTilesFar.dispose(); } catch { /* ignore */ }
+    try { this.osmBuildingsTilesSuperFar.dispose(); } catch { /* ignore */ }
+    try { this.osmProps.dispose(); } catch { /* ignore */ }
+    try { this.osmBuildingsExtruded.dispose(); } catch { /* ignore */ }
+    try { this.indoorDebugLines.dispose(); } catch { /* ignore */ }
     try { this.instances.dispose(); } catch { /* ignore */ }
     try { this.playerViz.dispose(); } catch { /* ignore */ }
     try { if (this._dockRight) this._dockRight.style.display = 'none'; } catch { /* ignore */ }

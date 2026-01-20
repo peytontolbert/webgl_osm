@@ -121,7 +121,10 @@ export class Camera {
   }
 
   tick(dt) {
-    const t = Math.max(0, Math.min(0.05, Number(dt) || 0));
+    // IMPORTANT: don't clamp to 50ms (20 FPS) — that causes "slow motion" navigation when the
+    // renderer is heavy. Instead, only cap very large deltas to avoid huge jumps after tab
+    // switches / debugger pauses.
+    const t = Math.max(0, Math.min(0.25, Number(dt) || 0));
     if (!t) return;
     const forward = vec3.create();
     vec3.subtract(forward, this.target, this.position);

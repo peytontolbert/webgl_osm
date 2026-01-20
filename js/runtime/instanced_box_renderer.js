@@ -15,6 +15,8 @@ uniform mat4 uViewProjection;
 
 out vec3 vN;
 out vec4 vC;
+out vec3 vWorldPos;
+flat out float vSeed;
 
 mat3 rotY(float a) {
   float c = cos(a);
@@ -32,6 +34,9 @@ void main() {
   vec3 n = normalize(R * aNrm);
   vN = n;
   vC = iColor;
+  vWorldPos = p;
+  // Stable per-instance seed from world translation (XZ).
+  vSeed = fract(sin(dot(iTranslate.xz, vec2(12.9898, 78.233))) * 43758.5453);
   gl_Position = uViewProjection * vec4(p, 1.0);
 }
 `;
@@ -40,9 +45,17 @@ const FS = `#version 300 es
 precision mediump float;
 in vec3 vN;
 in vec4 vC;
+in vec3 vWorldPos;
+flat in float vSeed;
 out vec4 fragColor;
 
 uniform vec3 uLightDir;
+uniform float uFacade; // 0 = plain, 1 = building facade treatment
+
+float hash21(vec2 p) {
+  // Cheap hash in [0..1).
+  return fract(sin(dot(p, vec2(127.1, 311.7)) + vSeed * 19.19) * 43758.5453);
+}
 
 void main() {
   vec3 N = normalize(vN);
@@ -50,7 +63,51 @@ void main() {
   float ndl = clamp(dot(N, L) * 0.5 + 0.5, 0.0, 1.0);
   float ambient = 0.22;
   float lit = ambient + (1.0 - ambient) * ndl;
-  fragColor = vec4(vC.rgb * lit, vC.a);
+
+  vec3 col = vC.rgb * lit;
+
+  // Optional building facade shading: adds window grid + subtle vertical gradient.
+  if (uFacade > 0.5) {
+    float isVertical = 1.0 - smoothstep(0.35, 0.55, abs(N.y));
+    // Darken roofs slightly.
+    if (N.y > 0.65) col *= 0.90;
+
+    if (isVertical > 0.001) {
+      vec2 uv;
+      if (abs(N.x) > abs(N.z)) uv = vec2(vWorldPos.z, vWorldPos.y);
+      else uv = vec2(vWorldPos.x, vWorldPos.y);
+
+      // Window cell frequency (cells per meter): ~2.2m wide, ~3.0m tall.
+      vec2 freq = vec2(0.45, 0.33);
+      vec2 g = uv * freq + vec2(vSeed * 11.0, 0.0);
+      vec2 cell = fract(g);
+      vec2 id = floor(g);
+
+      // Window rectangle inside each cell (soft edges).
+      float wx = smoothstep(0.16, 0.20, cell.x) * (1.0 - smoothstep(0.80, 0.84, cell.x));
+      float wy = smoothstep(0.18, 0.22, cell.y) * (1.0 - smoothstep(0.86, 0.90, cell.y));
+      float win = wx * wy;
+
+      // Randomly "lit" windows (very subtle in daylight).
+      float rnd = hash21(id);
+      float litW = step(0.62, rnd);
+      vec3 warm = vec3(1.00, 0.86, 0.68);
+      vec3 winCol = mix(col * 0.45, warm * 0.35, litW);
+
+      // Mullion/striping hint.
+      float stripe = smoothstep(0.48, 0.50, abs(cell.x - 0.5));
+      stripe *= (1.0 - smoothstep(0.50, 0.52, abs(cell.x - 0.5)));
+      float detail = clamp(win + stripe * 0.35, 0.0, 1.0);
+
+      col = mix(col * 0.92, winCol, detail);
+
+      // Vertical gradient: a bit darker near ground, slightly lighter up high.
+      float h = clamp((vWorldPos.y + 2.0) / 55.0, 0.0, 1.0);
+      col *= mix(0.86, 1.05, h);
+    }
+  }
+
+  fragColor = vec4(col, vC.a);
 }
 `;
 
@@ -106,6 +163,7 @@ export class InstancedBoxRenderer {
     const gl = this.gl;
     this.u.uViewProjection = this.program.u('uViewProjection');
     this.u.uLightDir = this.program.u('uLightDir');
+    this.u.uFacade = this.program.u('uFacade');
 
     const aPos = this.program.a('aPos');
     const aNrm = this.program.a('aNrm');
@@ -171,12 +229,13 @@ export class InstancedBoxRenderer {
     gl.bufferData(gl.ARRAY_BUFFER, buf, gl.DYNAMIC_DRAW);
   }
 
-  render(viewProjection, { lightDir = [0.35, 0.85, 0.25] } = {}) {
+  render(viewProjection, { lightDir = [0.35, 0.85, 0.25], facade = 0.0 } = {}) {
     if (!this.ready || this._instCount <= 0) return;
     const gl = this.gl;
     gl.useProgram(this.program.program);
     gl.uniformMatrix4fv(this.u.uViewProjection, false, viewProjection);
     gl.uniform3f(this.u.uLightDir, lightDir[0] ?? 0.3, lightDir[1] ?? 0.9, lightDir[2] ?? 0.2);
+    try { if (this.u.uFacade) gl.uniform1f(this.u.uFacade, Number(facade) || 0.0); } catch { /* ignore */ }
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.CULL_FACE);
     gl.cullFace(gl.BACK);

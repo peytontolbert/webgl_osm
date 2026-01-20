@@ -127,13 +127,16 @@ function makeHamptonRoadsOsmMap({ name = 'Hampton Roads (OSM)' } = {}) {
     createdAt: nowIso(),
     updatedAt: nowIso(),
     templateId: 'hampton_roads_osm',
+    // Render a larger "Virginia" ground plane while keeping dataset loading scoped to Hampton Roads.
+    // (Used by EditorApp to override map.bounds after dataset origin is known.)
+    worldBboxWgs84: { minLon: -83.6753, minLat: 36.5407, maxLon: -75.2420, maxLat: 39.4660 },
     // Temporary bounds; EditorApp will optionally replace XY bounds with dataset bounds when it loads.
     bounds: { minX: -500, minY: -500, minZ: 0, maxX: 500, maxY: 500, maxZ: 20 },
     grid: { width: w, height: h },
     dataset: {
       enabled: true,
       // Full Hampton Roads (all cities): roads + buildings. Rendering is camera-streamed in the editor to stay usable.
-      datasetId: 'osm_va_hampton_roads_cities_scene',
+      datasetId: 'osm_va_hampton_roads_cities_scene_va_outline',
       fitToBounds: true,
     },
     legacy: { kind: '' },
@@ -161,12 +164,14 @@ function makeHamptonRoadsOsmRoadsOvertureBuildingsMap({ name = 'Hampton Roads (O
     createdAt: nowIso(),
     updatedAt: nowIso(),
     templateId: 'hampton_roads_osm_overture',
+    // Render a larger "Virginia" ground plane while keeping dataset loading scoped to Hampton Roads.
+    worldBboxWgs84: { minLon: -83.6753, minLat: 36.5407, maxLon: -75.2420, maxLat: 39.4660 },
     // Temporary bounds; EditorApp will optionally replace XY bounds with dataset bounds when it loads.
     bounds: { minX: -500, minY: -500, minZ: 0, maxX: 500, maxY: 500, maxZ: 20 },
     grid: { width: w, height: h },
     dataset: {
       enabled: true,
-      datasetId: 'osm_va_hampton_roads_cities_osm_roads_overture_buildings',
+      datasetId: 'osm_va_hampton_roads_cities_osm_roads_overture_buildings_va_outline',
       fitToBounds: true,
     },
     legacy: { kind: '' },
@@ -240,6 +245,7 @@ export class MapStore {
       updatedAt: map.updatedAt,
       templateId: map.templateId || '',
       bounds: map.bounds,
+      worldBboxWgs84: map.worldBboxWgs84 || null,
       grid: map.grid,
       dataset: map.dataset || { enabled: false, datasetId: '', fitToBounds: true },
       legacy: map.legacy || { kind: '' },

@@ -55,6 +55,17 @@ export class ShaderProgram {
     if (!this.program) return -1;
     return this.gl.getAttribLocation(this.program, name);
   }
+
+  use() {
+    if (!this.program) return;
+    this.gl.useProgram(this.program);
+  }
+
+  dispose() {
+    if (!this.program) return;
+    try { this.gl.deleteProgram(this.program); } catch { /* ignore */ }
+    this.program = null;
+  }
 }
 
 

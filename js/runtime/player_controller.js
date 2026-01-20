@@ -10,6 +10,14 @@ export class PlayerController {
     this.pos = { x: 0, y: 0, z: 0 };
     this.eyeHeight = 1.2;
 
+    // Simple vertical physics + ground collision (terrain).
+    // Units are meters; gravity is in m/s^2.
+    this.standingOffset = 0.05; // keep feet slightly above terrain to avoid visual "sinking"
+    this.gravity = 28.0;
+    this._vz = 0.0;
+    this._onGround = false;
+    this.maxSnapDown = 0.75; // if ground drops less than this, stick to it (prevents tiny "floating")
+
     // Follow camera tuning (world-space: Y up)
     this.camDist = 10.0;
     this.camHeight = 4.5;
@@ -52,7 +60,9 @@ export class PlayerController {
   spawnAt(x, y) {
     this.pos.x = Number(x) || 0;
     this.pos.y = Number(y) || 0;
-    this._ground();
+    this._vz = 0;
+    this._onGround = false;
+    this._groundSnap();
     // Reset gameplay feel state so entering gameplay doesn't inherit old smoothing/velocity.
     this._vel.x = 0;
     this._vel.y = 0;
@@ -91,14 +101,62 @@ export class PlayerController {
     this.pitchRad = Math.max(-lim, Math.min(lim, this.pitchRad));
   }
 
-  _ground() {
+  _terrainHeightAtFeet() {
     const hz = this.getHeightAtXY ? this.getHeightAtXY(this.pos.x, this.pos.y) : 0;
-    this.pos.z = Number.isFinite(hz) ? hz : 0;
+    if (!Number.isFinite(hz)) return null;
+    return hz + (Number(this.standingOffset) || 0);
+  }
+
+  _groundSnap() {
+    const g = this._terrainHeightAtFeet();
+    if (typeof g !== 'number') return;
+    this.pos.z = g;
+    this._vz = 0;
+    this._onGround = true;
+  }
+
+  _applyGroundCollision(dt) {
+    const t = Math.max(0, Math.min(0.05, Number(dt) || 0));
+    const g = this._terrainHeightAtFeet();
+    if (typeof g !== 'number') return;
+
+    // If the terrain rose into us (or we just moved uphill), always snap up onto it.
+    if (this.pos.z <= g) {
+      this.pos.z = g;
+      this._vz = 0;
+      this._onGround = true;
+      return;
+    }
+
+    // Stick to ground for small step-downs (feels like walking on terrain, not hovering).
+    if (this._onGround) {
+      const dz = this.pos.z - g;
+      if (dz <= (Number(this.maxSnapDown) || 0)) {
+        this.pos.z = g;
+        this._vz = 0;
+        this._onGround = true;
+        return;
+      }
+      // Big drop: start falling.
+      this._onGround = false;
+    }
+
+    // Airborne: integrate gravity, then collide with ground.
+    this._vz -= (Number(this.gravity) || 0) * t;
+    this.pos.z += this._vz * t;
+    if (this.pos.z <= g) {
+      this.pos.z = g;
+      this._vz = 0;
+      this._onGround = true;
+    }
   }
 
   tick(dt, camera, keys) {
     if (!this.enabled) return;
-    const t = Math.max(0, Math.min(0.05, Number(dt) || 0));
+    // Use a bounded substep loop instead of clamping dt to 50ms.
+    // Clamping dt makes movement feel like "slow motion" when FPS drops under load.
+    const dtSec = Math.max(0, Math.min(0.25, Number(dt) || 0));
+    if (!dtSec) return;
 
     // Forward from yaw (XZ plane). We keep movement on the ground plane.
     const f = this._tmpForward;
@@ -124,17 +182,28 @@ export class PlayerController {
     const hasMove = ml > 1e-6;
     if (hasMove) { mx /= ml; mz /= ml; }
 
-    // Velocity approach (accel/decel)
+    // Velocity approach (accel/decel), integrated via substeps for stability.
     const targetVx = hasMove ? (mx * speed) : 0.0;
     const targetVy = hasMove ? (mz * speed) : 0.0;
     const k = (hasMove ? this.accel : this.decel);
-    const a = 1.0 - Math.exp(-k * t);
-    this._vel.x += (targetVx - this._vel.x) * a;
-    this._vel.y += (targetVy - this._vel.y) * a;
 
-    this.pos.x += this._vel.x * t;
-    this.pos.y += this._vel.y * t;
-    this._ground();
+    let remaining = dtSec;
+    const maxStep = 0.05; // 20 FPS physics step
+    const maxSubSteps = 8; // simulate up to 0.4s of motion per frame, then drop remainder
+    let steps = 0;
+    while (remaining > 1e-8 && steps < maxSubSteps) {
+      const t = Math.min(maxStep, remaining);
+      const a = 1.0 - Math.exp(-k * t);
+      this._vel.x += (targetVx - this._vel.x) * a;
+      this._vel.y += (targetVy - this._vel.y) * a;
+
+      this.pos.x += this._vel.x * t;
+      this.pos.y += this._vel.y * t;
+      this._applyGroundCollision(t);
+
+      remaining -= t;
+      steps++;
+    }
 
     // Update follow camera:
     // world space mapping: world.x = data.x, world.z = data.y, world.y = data.z
@@ -154,7 +223,8 @@ export class PlayerController {
     // Smooth over-shoulder offset for third-person camera (like MC "toggle side").
     {
       const sideTarget = (this.viewMode === 'third') ? this._camSideTarget : 0.0;
-      const sideLerp = 1.0 - Math.exp(-10.0 * t);
+      const camDt = Math.min(0.10, dtSec);
+      const sideLerp = 1.0 - Math.exp(-10.0 * camDt);
       this.camSide += (sideTarget - this.camSide) * sideLerp;
     }
 
@@ -165,7 +235,8 @@ export class PlayerController {
         ty + lookY * 10.0,
         tz + lookZ * 10.0,
       );
-      this._applyCameraRig(t, camera, desiredPos, desiredTarget, /* isThird */ false);
+      const camDt = Math.min(0.10, dtSec);
+      this._applyCameraRig(camDt, camera, desiredPos, desiredTarget, /* isThird */ false);
     } else {
       // Over-shoulder: shift camera along "right" vector.
       const sideX = r[0] * this.camSide;
@@ -176,7 +247,8 @@ export class PlayerController {
         ty + this.camHeight,
         tz - lookZ * this.camDist + sideZ,
       );
-      this._applyCameraRig(t, camera, desiredPos, desiredTarget, /* isThird */ true);
+      const camDt = Math.min(0.10, dtSec);
+      this._applyCameraRig(camDt, camera, desiredPos, desiredTarget, /* isThird */ true);
     }
   }
 
